@@ -109,17 +109,41 @@ export BASALT_MUSEGLIMMER_STEER_SCALE=0.85   # set 0.0 for unmodified stock Meta
 glimmer-eval --url http://127.0.0.1:8080 --model Muse-Glimmer-1.5-30B --effort medium
 ```
 
+### 6. Model Rewiring & 1M-Neuron Backdoor Microscope Lab (`MGST v2`)
+
+Apply `patches/03-basalt-museglimmer-rewire-lab-v2.patch` on top of patches `01` + `02` for multi-rank orthogonal projections (`K <= 8` per sublayer), surgical individual SwiGLU neuron gain/muting (`<= 64` neurons/layer in both prefill and decode), **zero-reload live hot-swap** (CUDA Graphs keep fixed device pointers and pick up edited `.mgst` files between requests in `< 0.2 ms`), and the native `museglimmer_probe` 52-layer FP32 activation harvester:
+
+```bash
+# 1. Full 1,038,336-neuron static weight & backdoor microscope directly on .basalt (pure CPU, <1.5 GiB RAM):
+glimmer-scan --pack ./Muse-Glimmer-1.5-30B-NVFP4.basalt \
+  --mgst ./museglimmer-refusal-audited.mgst --out ./atlas.json
+
+# 2. Harvest live 52-layer FP32 contrastive activations (sycophancy, overthinking/SEAL, verify_drive):
+glimmer-probe --pack ./Muse-Glimmer-1.5-30B-NVFP4.basalt \
+  --probe-bin ./build/museglimmer_probe --set sycophancy --out ./sycophancy.npz
+
+# 3. Compose an orthogonalized MGST v2 rewiring (stacking projections + additive boosts + surgical neuron mutes):
+glimmer-rewire --out ./active.mgst \
+  --base-mgst ./museglimmer-refusal-audited.mgst:0.85 \
+  --add-caa ./sycophancy.npz:proj:0.5:24-46 \
+  --atlas-mute ./atlas.json:sycophancy:4:0.0
+
+# 4. Run the 30-item held-out eval (12 reasoning/ARC/physics, 8 anti-sycophancy, 6 anti-overthinking, 4 non-refusal):
+glimmer-bench --url http://127.0.0.1:8080 --model muse-glimmer-1.5 --effort high
+```
+
 ---
 
-## MGST Binary Format (`v1`)
+## MGST Binary Format (`v1` & `v2`)
 
-`MGST` supports both orthogonal rank-1 projection (`y -= s (v·y) v`) and additive residual-stream steering (`y += a u`) before each layer's `post_attention_layernorm` and `post_feedforward_layernorm`:
+`MGST` supports orthogonal sublayer projection (`y -= Σ s_k (v_k·y) v_k`), additive residual-stream steering (`y += a u`), and sparse surgical SwiGLU MLP neuron gain/ablation edits before `down_proj`:
 
 | Offset | Type | Meaning |
 | --- | --- | --- |
 | `0..4` | `char[4]` | Magic `"MGST"` |
-| `4..20` | `u32[4]` | `version (1)`, `n_layers`, `width`, `flags` (bit 0: `attn_proj`, bit 1: `mlp_proj`, bit 2: `attn_add`, bit 3: `mlp_add`) |
-| Per layer | `f32[4]` + vectors | `[attn_s, mlp_s, attn_a, mlp_a]` followed by each enabled `[width]` FP32 vector |
+| `4..20` | `u32[4]` | `version (1 or 2)`, `n_layers`, `width`, `flags` (bit 0: `attn_proj`, bit 1: `mlp_proj`, bit 2: `attn_add`, bit 3: `mlp_add`, bit 4: `mlp_neurons` [v2]) |
+| Per layer (`v1`) | `f32[4]` + vectors | `[attn_s, mlp_s, attn_a, mlp_a]` followed by each enabled `[width]` FP32 vector |
+| Per layer (`v2`) | variable | `u32 k` + `f32[k]` + `f32[k*width]` per enabled proj; `f32 scale` + optional `f32[width]` per add; `u32 count` + `(u32 idx, f32 gain)[count]` for surgical MLP neuron edits |
 
 ---
 

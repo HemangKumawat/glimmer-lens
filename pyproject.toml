@@ -18,6 +18,10 @@ dev = ["pytest>=8.0"]
 [project.scripts]
 glimmer-audit = "glimmer_lens.audit:main"
 glimmer-eval = "glimmer_lens.eval_sweetspot:main"
+glimmer-scan = "glimmer_lens.scan:main"
+glimmer-probe = "glimmer_lens.probe:main"
+glimmer-rewire = "glimmer_lens.rewire:main"
+glimmer-bench = "glimmer_lens.bench:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
