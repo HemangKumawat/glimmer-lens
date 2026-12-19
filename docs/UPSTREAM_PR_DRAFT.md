@@ -1,4 +1,8 @@
-# Upstream PR Draft for `jesdga95/basalt` (targeting `release/muse-glimmer`)
+# Upstream PR for `jesdga95/basalt` (Submitted as `#3363`)
+
+- **Live PR:** https://github.com/jesdga95/basalt/pull/3363
+- **Fork branch (PR):** https://github.com/HemangKumawat/basalt/tree/pr/museglimmer-16gb-offload
+- **Fork branch (PR + FP32 steering):** https://github.com/HemangKumawat/basalt/tree/feat/museglimmer-16gb-and-steer
 
 **Title:** `museglimmer: exclude vision weights from VRAM plan and add single-card 16 GB host-RAM offload`
 

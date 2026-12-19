@@ -47,18 +47,24 @@ Run Meta's **Muse Glimmer 1.5 30B NVFP4 + DFlash-2** on a single **16 GB NVIDIA 
 
 ## Quick Start
 
-### 1. Build Patched Basalt (`release/muse-glimmer`)
+### 1. Build Basalt with 16 GB Offload (+ Optional FP32 Steering)
+
+The 16 GB single-card offload is submitted upstream as **[jesdga95/basalt#3363](https://github.com/jesdga95/basalt/pull/3363)**. Until it merges (or if you want the runtime FP32 MGST steering kernel included immediately), clone the ready-to-build fork branch directly:
 
 ```bash
-git clone --branch release/muse-glimmer https://github.com/jesdga95/basalt.git
+# Option A (fastest): ready-to-build fork with 16 GB offload + FP32 MGST steering
+git clone --branch feat/museglimmer-16gb-and-steer https://github.com/HemangKumawat/basalt.git
 cd basalt
-git apply /path/to/glimmer-lens/patches/01-basalt-museglimmer-16gb-offload.patch
-# Optional: add runtime FP32 sublayer projection & additive steering (MGST):
-git apply /path/to/glimmer-lens/patches/02-basalt-museglimmer-fp32-steering.patch
+
+# Option B: apply clean patches to an existing jesdga95/basalt (release/muse-glimmer) checkout
+# git apply /path/to/glimmer-lens/patches/01-basalt-museglimmer-16gb-offload.patch  # matches PR #3363
+# git apply /path/to/glimmer-lens/patches/02-basalt-museglimmer-fp32-steering.patch
 
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="museglimmer" -DBUILD_TESTING=ON
 cmake --build build -j --target basalt basalt-bench museglimmer_spill_test museglimmer_forward_test museglimmer_draft_test
 ```
+
+*(Already running upstream [jesdga95/basalt](https://github.com/jesdga95/basalt) on a 24/32 GB card — or on 16 GB once [#3363](https://github.com/jesdga95/basalt/pull/3363) merges? You can use `glimmer-audit` and `glimmer-eval` standalone against any running Basalt server, or apply only patch `02` for FP32 runtime steering.)*
 
 ### 2. Convert Official Meta Weights (Byte-for-Byte Verified)
 
