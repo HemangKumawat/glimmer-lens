@@ -1,0 +1,849 @@
+diff --git a/docs/models/museglimmer.md b/docs/models/museglimmer.md
+index 7cbd538..5c358c5 100644
+--- a/docs/models/museglimmer.md
++++ b/docs/models/museglimmer.md
+@@ -47,7 +47,10 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
+ 
+ ## Memory
+ 
+-Weights 14.6 GiB on the main card. Each slot's caches: the 39 window layers keep rings of 4,096 positions (the window and
++Weights 14.6 GiB on the main card (with the DFlash 2 drafter, 16.3 GiB). On a single 16 GB card, the engine moves the
++token embedding to zero-copy mapped page-locked RAM (0.71 GiB) and streams only the overflow layers over PCIe through a
++2-slot double-buffered VRAM stage interleaved evenly across the stack; cards with enough VRAM keep every tensor on the
++card unchanged. Each slot's caches: the 39 window layers keep rings of 4,096 positions (the window and
+ a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with `--max-context`, up to 1,048,576:
+ 
+ | `--kv` | per position (13 global layers) | a cell (a layer's keys, or values, at one position) |
+diff --git a/src/models/museglimmer/model.cpp b/src/models/museglimmer/model.cpp
+index 7f09767..36cecac 100644
+--- a/src/models/museglimmer/model.cpp
++++ b/src/models/museglimmer/model.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include "models/museglimmer/drafter.hpp"
+ #include "models/museglimmer/prompt.hpp"
++#include "models/museglimmer/spill.hpp"
+ 
+ #include "basalt/models/vram_reserve.hpp"
+ #include "basalt/program/flag_rules.hpp"
+@@ -18,6 +19,7 @@
+ #include "basalt/kernels/nvfp4_planes.hpp"
+ #include "basalt/log.hpp"
+ #include "basalt/platform/file.hpp"
++#include "basalt/platform/memory.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -153,10 +155,19 @@ MuseGlimmerModel::MuseGlimmerModel() = default;
+ MuseGlimmerModel::~MuseGlimmerModel() {
+     for (cudaStream_t s : clear_streams_)
+         if (s) cudaStreamDestroy(s);
++    if (spill_stream_) cudaStreamDestroy(spill_stream_);
++    if (spill_start_) cudaEventDestroy(spill_start_);
++    if (spill_join_) cudaEventDestroy(spill_join_);
++    for (int i = 0; i < 2; ++i) {
++        if (spill_ready_[i]) cudaEventDestroy(spill_ready_[i]);
++        if (spill_freed_[i]) cudaEventDestroy(spill_freed_[i]);
++    }
+     for (const auto& [d, p] : dev_) {
+         const core::OnDevice on(d);
+         cudaFree(p);
+     }
++    for (void* h : host_pinned_)
++        if (h) cudaFreeHost(h);
+     if (fd_ >= 0) platform::close_fd(fd_);
+ }
+ 
+@@ -285,7 +296,26 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
+     const int64_t E = g.n_embd, Vr = g.vocab_rows();
+     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+ 
+-    if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
++    SpillPlan sp;
++    SpillLayout slay;
++    if (!cut_.split()) {
++        size_t free_b0 = 0, total_b0 = 0;
++        basalt::core::gpu_mem_info(&free_b0, &total_b0);
++        const uint64_t host_avail = platform::available_memory();
++        std::string sp_err;
++        if (!compute_spill_plan(pack_, req, (uint64_t) free_b0, host_avail, want, kv_, sp, slay, sp_err))
++            return {model::Status::Error, core::refuse_settings(sp_err)};
++    } else {
++        slay = make_spill_layout(g);
++        sp.layer_order.assign((size_t) g.n_layers, -1);
++    }
++
++    if (sp.embd_host) {
++        if (!mat_host_mapped("token_embd", Vr, E, reads, file, embd_, err)) return fail(err);
++    } else {
++        if (!mat("token_embd", Vr, E, reads, file, embd_, err)) return fail(err);
++    }
++    if (!mat("output", Vr, E, reads, file, head_, err)) return fail(err);
+     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
+     load_dev_ = device_of(card_of(g.n_layers - 1));
+     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
+@@ -307,6 +337,30 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
+             rope_swa_.push_back({dl, dh});
+         }
+     }
++    if (sp.n_spill > 0) {
++        load_dev_ = device_;
++        spill_stage_bytes_ = slay.stage_bytes;
++        for (int b = 0; b < 2; ++b) {
++            spill_stage_[b] = static_cast<uint8_t*>(device_buf(slay.stage_bytes));
++            if (!spill_stage_[b]) return fail("out of device memory for the layer spill staging buffer");
++        }
++        if (cudaStreamCreateWithFlags(&spill_stream_, cudaStreamNonBlocking) != cudaSuccess ||
++            cudaEventCreateWithFlags(&spill_start_, cudaEventDisableTiming) != cudaSuccess ||
++            cudaEventCreateWithFlags(&spill_join_, cudaEventDisableTiming) != cudaSuccess ||
++            cudaEventCreateWithFlags(&spill_ready_[0], cudaEventDisableTiming) != cudaSuccess ||
++            cudaEventCreateWithFlags(&spill_ready_[1], cudaEventDisableTiming) != cudaSuccess ||
++            cudaEventCreateWithFlags(&spill_freed_[0], cudaEventDisableTiming) != cudaSuccess ||
++            cudaEventCreateWithFlags(&spill_freed_[1], cudaEventDisableTiming) != cudaSuccess)
++            return fail("cannot create spill stream/events");
++        spill_hosts_.assign((size_t) sp.n_spill, nullptr);
++        for (int k = 0; k < sp.n_spill; ++k) {
++            void* hp = nullptr;
++            if (cudaHostAlloc(&hp, slay.stage_bytes, cudaHostAllocDefault) != cudaSuccess || !hp)
++                return fail("out of pinned host memory for spilled layer " + std::to_string(k));
++            host_pinned_.push_back(hp);
++            spill_hosts_[(size_t) k] = static_cast<uint8_t*>(hp);
++        }
++    }
+     layers_.assign((size_t) g.n_layers, LayerWeights{});
+     layer_bytes_.clear();
+     for (int l = 0; l < g.n_layers; ++l) {
+@@ -316,10 +370,27 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
+         load_dev_ = device_of(card_of(l));
+         w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
+         const uint64_t before = weight_bytes_;
+-        if (!mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, err) || !mat(b + "attn_output", E, qd, reads, file, w.o, err) ||
+-            !mat(b + "ffn_gate", g.n_ff, E, reads, file, w.gate, err) || !mat(b + "ffn_up", g.n_ff, E, reads, file, w.up, err) ||
+-            !mat(b + "ffn_down", E, g.n_ff, reads, file, w.down, err))
+-            return fail(err);
++        const int sk = sp.layer_order[(size_t) l];
++        if (sk >= 0) {
++            w.spill_idx = sk;
++            uint8_t* hbase = spill_hosts_[(size_t) sk];
++            const uint8_t* sbase = spill_stage_[sk & 1];
++            if (!mat_into_host(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, hbase + slay.off_qgkv, sbase + slay.off_qgkv, w.qgkv, err) ||
++                !mat_into_host(b + "attn_output", E, qd, reads, file, hbase + slay.off_o, sbase + slay.off_o, w.o, err) ||
++                !mat_into_host(b + "ffn_gate", g.n_ff, E, reads, file, hbase + slay.off_gate, sbase + slay.off_gate, w.gate, err) ||
++                !mat_into_host(b + "ffn_up", g.n_ff, E, reads, file, hbase + slay.off_up, sbase + slay.off_up, w.up, err) ||
++                !mat_into_host(b + "ffn_down", E, g.n_ff, reads, file, hbase + slay.off_down, sbase + slay.off_down, w.down, err))
++                return fail(err);
++        } else {
++            uint8_t* dbase = static_cast<uint8_t*>(device_buf(slay.stage_bytes));
++            if (!dbase) return fail("out of device memory loading layer " + std::to_string(l));
++            if (!mat_into_dev(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, dbase + slay.off_qgkv, w.qgkv, err) ||
++                !mat_into_dev(b + "attn_output", E, qd, reads, file, dbase + slay.off_o, w.o, err) ||
++                !mat_into_dev(b + "ffn_gate", g.n_ff, E, reads, file, dbase + slay.off_gate, w.gate, err) ||
++                !mat_into_dev(b + "ffn_up", g.n_ff, E, reads, file, dbase + slay.off_up, w.up, err) ||
++                !mat_into_dev(b + "ffn_down", E, g.n_ff, reads, file, dbase + slay.off_down, w.down, err))
++                return fail(err);
++        }
+         layer_bytes_.push_back(weight_bytes_ - before);
+         // [split] a layer's attention norm runs in the layer before's ffn_end (layer 0's in the embedding's step): on that
+         // layer's card
+@@ -387,9 +458,17 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
+         return {model::Status::Error, e};
+     floor_extras_ = {laid[0].extra};
+     ctx_ = want;
+-    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of NVFP4 on the card as the release stores them (projections, embedding "
+-                      "and head); context %lld x %llu sessions, %s KV",
+-                      (double) weight_bytes_ / (double) kGiB, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
++    if (host_weight_bytes_ > 0) {
++        basalt::log::info("basalt museglimmer", "weights: %.2f GiB NVFP4 on card + %.2f GiB in pinned RAM (%s, %d/%d layers streamed "
++                          "over PCIe, 2x%.0f MiB stage); context %lld x %llu sessions, %s KV",
++                          (double) weight_bytes_ / (double) kGiB, (double) host_weight_bytes_ / (double) kGiB,
++                          embd_host_ ? "token_embd mapped" : "token_embd on card", (int) spill_hosts_.size(), g.n_layers,
++                          (double) spill_stage_bytes_ / (double) kMiB, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
++    } else {
++        basalt::log::info("basalt museglimmer", "weights: %.2f GiB of NVFP4 on the card as the release stores them (projections, embedding "
++                          "and head); context %lld x %llu sessions, %s KV",
++                          (double) weight_bytes_ / (double) kGiB, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
++    }
+     return {};
+ }
+ 
+@@ -513,17 +592,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+     c.role = "main";
+     c.free = ask.cards[0].free;
+     c.total = ask.cards[0].total;
+-    for (const auto& [name, t] : pack.tensors) {
+-        if (name.starts_with("dflash.")) continue;   // the drafter's, below
+-        if (t.type == kTypeBF16) {   // a norm: its fp32 factors
+-            c.weights += core::cuda_malloc_bytes(t.bytes * 2);
+-            continue;
+-        }
+-        if (name.ends_with(".ffn_up.input_scale")) continue;   // the prompt path reads gate's for both
+-        c.weights += core::cuda_malloc_bytes(t.bytes);
++    c.weights = full_card_weight_bytes(pack, req, want);
++    SpillPlan sp;
++    SpillLayout slay;
++    std::string sp_err;
++    if (compute_spill_plan(pack, req, c.free, ask.host_available, want, kv, sp, slay, sp_err)) {
++        c.weights = c.weights > sp.vram_saved ? c.weights - sp.vram_saved : 0;
++        p.host.pinned += sp.host_bytes;
++    } else if (!sp_err.empty()) {
++        p.why = sp_err;
+     }
+-    if (req.draft) c.weights += drafter_card_bytes(pack);
+-    c.weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
+     const program::VramReserve reserve =
+         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
+     c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision);
+@@ -538,7 +616,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+         if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv);
+     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
+     const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, core::vmm::supported() ? core::vmm::granularity() : 0);
+-    if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
++    if (!p.why.empty()) {
++        // already refused by compute_spill_plan
++    } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
+         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
+     } else if (c.weights > c.free) {
+         p.why = "museglimmer: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
+diff --git a/src/models/museglimmer/model.hpp b/src/models/museglimmer/model.hpp
+index f334a3e..7996320 100644
+--- a/src/models/museglimmer/model.hpp
++++ b/src/models/museglimmer/model.hpp
+@@ -45,6 +45,8 @@ struct LayerWeights {
+     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
+     /// (the release gives up the same one) and down's
+     const float *in_gate_up = nullptr, *in_down = nullptr;
++    /// Single-card host-RAM spill index (0 .. n_spill - 1), or -1 when this layer's five NVFP4 matrices reside on the card.
++    int spill_idx = -1;
+ };
+ 
+ /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
+@@ -99,10 +101,23 @@ public:
+     uint64_t card_spare() const { return card_spare_; }
+     /// The global layers' bytes of one position (on card `card`; -1: every card).
+     uint64_t position_bytes(int card = -1) const;
++    /// Single-card pinned host-RAM offload: mapped token_embd and interleaved double-buffered PCIe layer streaming.
++    bool embd_on_host() const { return embd_host_ != nullptr; }
++    bool has_spill() const { return !spill_hosts_.empty(); }
++    int spill_layers() const { return (int) spill_hosts_.size(); }
++    void spill_begin(cudaStream_t st) const;
++    void spill_wait(int spill_idx, cudaStream_t st) const;
++    void spill_release(int spill_idx, cudaStream_t st) const;
++    void spill_end(cudaStream_t st) const;
+ 
+ private:
+     float* norm(const std::string& name, bool centered, std::string& err);
+     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
++    bool mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
++    bool mat_into_host(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, uint8_t* host_dst,
++                       const uint8_t* stage_dev, Mat& m, std::string& err);
++    bool mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst,
++                      Mat& m, std::string& err);
+     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
+     // drafter_load.cpp
+     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
+@@ -148,6 +163,15 @@ private:
+     std::vector<core::KvFloorShape> floor_shapes_;   ///< per card: its cells' share of a conversation
+     mutable vision::ImageEncoder vis_;       ///< [vision]
+     uint64_t card_spare_ = 0;
++    std::vector<void*> host_pinned_;
++    void* embd_host_ = nullptr;
++    cudaStream_t spill_stream_ = nullptr;
++    cudaEvent_t spill_start_ = nullptr, spill_join_ = nullptr;
++    cudaEvent_t spill_ready_[2] = {}, spill_freed_[2] = {};
++    uint8_t* spill_stage_[2] = {};
++    std::vector<uint8_t*> spill_hosts_;
++    uint64_t spill_stage_bytes_ = 0;
++    uint64_t host_weight_bytes_ = 0;
+ };
+ 
+ /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
+diff --git a/src/models/museglimmer/museglimmer.cmake b/src/models/museglimmer/museglimmer.cmake
+index d839aca..f28f2a9 100644
+--- a/src/models/museglimmer/museglimmer.cmake
++++ b/src/models/museglimmer/museglimmer.cmake
+@@ -7,7 +7,7 @@ add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/mode
+   src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
+   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
+   src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp
+-  src/models/museglimmer/batch_draft.cpp)
++  src/models/museglimmer/batch_draft.cpp src/models/museglimmer/spill.cpp)
+ target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
+   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
+ target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm prefill_fp4 cublas_library core
+@@ -21,6 +21,11 @@ if(BUILD_TESTING)
+   target_include_directories(museglimmer_adapter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+   target_link_libraries(museglimmer_adapter_test PRIVATE model_museglimmer model_file grammar ${_gpu_runtime_target})
+   basalt_cpu_test(NAME museglimmer_adapter COMMAND museglimmer_adapter_test)
++  # single-card 16 GB offload planning and interleaved layer order (CPU)
++  add_executable(museglimmer_spill_test tests/models/museglimmer/spill_test.cpp)
++  target_include_directories(museglimmer_spill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
++  target_link_libraries(museglimmer_spill_test PRIVATE model_museglimmer ${_gpu_runtime_target})
++  basalt_cpu_test(NAME museglimmer_spill COMMAND museglimmer_spill_test)
+   # a pack's greedy tokens and repeat bits (needs the pack in BASALT_MUSEGLIMMER_PACK and a device, else skipped)
+   add_executable(museglimmer_forward_test tests/models/museglimmer/forward_test.cpp)
+   target_include_directories(museglimmer_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+diff --git a/src/models/museglimmer/prompt.cpp b/src/models/museglimmer/prompt.cpp
+index 9c68904..db715ec 100644
+--- a/src/models/museglimmer/prompt.cpp
++++ b/src/models/museglimmer/prompt.cpp
+@@ -198,6 +198,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t*
+     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
+     const auto attn_input = [&](int l) { fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st); };
+     if (l0 == 0) attn_input(0);
++    const bool spilling = m.has_spill() && l0 == 0 && l1 == g.n_layers;
++    if (spilling) m.spill_begin(st);
+     constexpr int kSlice = 4;
+     for (int l = l0; l < l1; ++l) {
+         if (paced && l % kSlice == 0) {
+@@ -206,6 +208,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t*
+             model::beside_take(((int64_t) rows * std::min(kSlice, g.n_layers - l) + g.n_layers - 1) / g.n_layers);
+         }
+         const LayerWeights& w = m.layer(l);
++        if (spilling && w.spill_idx >= 0) m.spill_wait(w.spill_idx, st);
+         const LayerShape& s = w.sh;
+         // the attention's products W4A4: their inputs (the normed residual, from the layer before; the gated attention)
+         // rounded to NVFP4 with per-token scales
+@@ -231,11 +234,13 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t*
+         FfnEnd fe;
+         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+         ffn_end(fe, rows, E, st);
++        if (spilling && w.spill_idx >= 0) m.spill_release(w.spill_idx, st);
+         if (l + 1 < g.n_layers) attn_input(l + 1);
+         for (int j = 0; j < kTaps; ++j)
+             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+     }
++    if (spilling) m.spill_end(st);
+ }
+ 
+ }  // namespace basalt::models::museglimmer
+diff --git a/src/models/museglimmer/session_forward.cpp b/src/models/museglimmer/session_forward.cpp
+index 5efd4c6..3b7cc35 100644
+--- a/src/models/museglimmer/session_forward.cpp
++++ b/src/models/museglimmer/session_forward.cpp
+@@ -139,8 +139,11 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
+     const int E = g_.n_embd;
+     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
+     const int32_t* pos = x.io + x.R;
++    const bool spilling = m_.has_spill() && l0 == 0 && l1 == g_.n_layers;
++    if (spilling) m_.spill_begin(st);
+     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
+         const LayerWeights& w = m_.layer(l);
++        if (spilling && w.spill_idx >= 0) m_.spill_wait(w.spill_idx, st);
+         const LayerShape& s = w.sh;
+         product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+         Prep p;
+@@ -186,12 +189,14 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
+             fe.next_w = m_.output_norm(), fe.xn = x.xn;
+         }
+         ffn_end(fe, rows, E, st);
++        if (spilling && w.spill_idx >= 0) m_.spill_release(w.spill_idx, st);
+         for (int j = 0; j < kTaps; ++j) {
+             if (kTapLayers[j] != l) continue;
+             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
+             else if (sh_->split->tap[(size_t) j]) bk::copy_from_mapped(sh_->split->tap[(size_t) j], x.x, (int64_t) rows * E, st);   // [split]
+         }
+     }
++    if (spilling) m_.spill_end(st);
+ }
+ 
+ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,
+diff --git a/src/models/museglimmer/session_internal.hpp b/src/models/museglimmer/session_internal.hpp
+index b5fa142..f9fecb9 100644
+--- a/src/models/museglimmer/session_internal.hpp
++++ b/src/models/museglimmer/session_internal.hpp
+@@ -173,8 +173,8 @@ public:
+     model::Result kv_back(int64_t positions) override;
+     void kv_trim(int64_t positions) override;
+     std::string kv_pool_line() const override;
+-    // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
+-    int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
++    // a split or spilled single-card model reads prompts between windows (avoids concurrent access to the layer stage)
++    int prefill_window_rows() const override { return (m_.cut().split() || m_.has_spill()) ? 0 : kChunk; }
+     int prefill_beside_rows() const override { return 1; }
+     std::vector<CardKv> kv_by_card() const override;
+     std::vector<CardKv> kv_unmapped_by_card() const override;
+diff --git a/src/models/museglimmer/spill.cpp b/src/models/museglimmer/spill.cpp
+new file mode 100644
+index 0000000..ef3473a
+--- /dev/null
++++ b/src/models/museglimmer/spill.cpp
+@@ -0,0 +1,279 @@
++// src/models/museglimmer/spill.cpp - single-card pinned host-RAM offload planning, allocation and PCIe streaming.
++#include "models/museglimmer/spill.hpp"
++
++#include "models/museglimmer/drafter.hpp"
++#include "models/museglimmer/model.hpp"
++
++#include "basalt/core/alloc_granule.hpp"
++#include "basalt/core/loader.hpp"
++#include "basalt/core/vmm.hpp"
++#include "basalt/kernels/nvfp4_planes.hpp"
++#include "basalt/models/vram_reserve.hpp"
++#include "basalt/program/flag_rules.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <string>
++
++namespace basalt::models::museglimmer {
++namespace {
++
++constexpr uint64_t kGiB = 1ull << 30;
++constexpr uint64_t kMiB = 1ull << 20;
++constexpr int kTypeBF16 = 30;
++constexpr int kTypeNvfp4Planes = 45;
++
++uint64_t align4k(uint64_t n) { return (n + 4095ull) & ~4095ull; }
++
++uint64_t spill_cell_bytes(const Geometry& g, KvType kv) { return (uint64_t) kv_cell_bytes(kv, g.n_kv, g.hd); }
++
++uint64_t spill_conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter) {
++    uint64_t n = pool_fixed_bytes(g, drafter);
++    for (int l = 0; l < g.n_layers; ++l)
++        n += 2 * spill_cell_bytes(g, kv) * (g.swa[(size_t) l] ? (uint64_t) g.window + kChunk : (uint64_t) context);
++    return n;
++}
++
++}  // namespace
++
++uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions);
++
++SpillLayout make_spill_layout(const Geometry& g) {
++    namespace nvfp4p = basalt::kernels::nvfp4p;
++    const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
++    const uint64_t b_qgkv = (uint64_t) nvfp4p::bytes(2 * qd + 2 * kd, E);
++    const uint64_t b_o    = (uint64_t) nvfp4p::bytes(E, qd);
++    const uint64_t b_gate = (uint64_t) nvfp4p::bytes(g.n_ff, E);
++    const uint64_t b_up   = (uint64_t) nvfp4p::bytes(g.n_ff, E);
++    const uint64_t b_down = (uint64_t) nvfp4p::bytes(E, g.n_ff);
++    SpillLayout l;
++    l.off_qgkv = 0;
++    l.off_o    = align4k(l.off_qgkv + b_qgkv);
++    l.off_gate = align4k(l.off_o + b_o);
++    l.off_up   = align4k(l.off_gate + b_gate);
++    l.off_down = align4k(l.off_up + b_up);
++    l.stage_bytes = align4k(l.off_down + b_down);
++    l.layer_vram_saved = core::cuda_malloc_bytes(l.stage_bytes);
++    l.stage_vram_cost = 2 * core::cuda_malloc_bytes(l.stage_bytes);
++    return l;
++}
++
++uint64_t full_card_weight_bytes(const Pack& pack, const model::LoadRequest& req, int64_t want) {
++    const Geometry& g = pack.geo;
++    const SpillLayout lay = make_spill_layout(g);
++    uint64_t w = (uint64_t) g.n_layers * lay.layer_vram_saved;
++    for (const auto& [name, t] : pack.tensors) {
++        if (name.starts_with("dflash.") || name.starts_with("v.")) continue;
++        if (name.starts_with("blk.") && name.ends_with(".weight") && t.type == kTypeNvfp4Planes) continue;
++        if (t.type == kTypeBF16) {
++            w += core::cuda_malloc_bytes(t.bytes * 2);
++            continue;
++        }
++        if (name.ends_with(".ffn_up.input_scale")) continue;
++        w += core::cuda_malloc_bytes(t.bytes);
++    }
++    if (req.draft) w += drafter_card_bytes(pack);
++    w += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) +
++         core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
++    return w;
++}
++
++std::vector<int> interleaved_spill_order(int n_layers, int n_spill) {
++    std::vector<int> order((size_t) std::max(n_layers, 0), -1);
++    if (n_spill <= 0 || n_layers <= 0) return order;
++    if (n_spill >= n_layers) {
++        for (int i = 0; i < n_layers; ++i) order[(size_t) i] = i;
++        return order;
++    }
++    for (int i = 0; i < n_spill; ++i) {
++        const int l = (int) (((int64_t) (i + 1) * n_layers) / (n_spill + 1));
++        order[(size_t) l] = i;
++    }
++    return order;
++}
++
++bool compute_spill_plan(const Pack& pack, const model::LoadRequest& req, uint64_t card_free, uint64_t host_avail,
++                        int64_t want, KvType kv, SpillPlan& sp, SpillLayout& lay, std::string& err) {
++    const Geometry& g = pack.geo;
++    lay = make_spill_layout(g);
++    sp = SpillPlan{};
++    sp.layer_order.assign((size_t) g.n_layers, -1);
++
++    const uint64_t full_w = full_card_weight_bytes(pack, req, want);
++    const TensorRef* te = pack.find("token_embd.weight");
++    const uint64_t embd_raw = te ? te->bytes : 0;
++    const uint64_t embd_vram = te ? core::cuda_malloc_bytes(te->bytes) : 0;
++    const program::VramReserve reserve =
++        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
++    const uint64_t vis_extra = vision_room(pack, req.vision);
++    const uint64_t spare_vis = (uint64_t) reserve.mib * kMiB + vis_extra;
++    const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
++    const bool drafter = req.draft && g.draft.layers > 0;
++    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess);
++    const uint64_t conv = kSessionOwn + spill_conv_bytes(g, want, kv, drafter);
++    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
++    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, gran);
++    const uint64_t attach_need = attach_bytes(pack, want, kv, (int) n_sess) + spare_vis + shape.plan.conv(want) + kSessionGraphs;
++    const uint64_t non_weight = std::max(shared + spare_vis + conv, attach_need);
++    constexpr uint64_t kSpillMargin = 96 * kMiB;
++
++    if (full_w + non_weight > card_free) {
++        sp.embd_host = (embd_raw > 0);
++        sp.embd_vram_saved = sp.embd_host ? embd_vram : 0;
++        const uint64_t after_embd = full_w - sp.embd_vram_saved + non_weight;
++        int need_spill = 0;
++        if (after_embd > card_free) {
++            const uint64_t deficit = after_embd + lay.stage_vram_cost + kSpillMargin - card_free;
++            need_spill = (int) ((deficit + lay.layer_vram_saved - 1) / lay.layer_vram_saved);
++        }
++        if (need_spill > g.n_layers) {
++            err = "museglimmer: even offloading all " + std::to_string(g.n_layers) + " layers needs more VRAM than free (" +
++                  std::to_string(card_free >> 20) + " MiB)";
++            return false;
++        }
++        sp.n_spill = need_spill;
++    }
++
++    if (sp.n_spill > 0) {
++        sp.layer_order = interleaved_spill_order(g.n_layers, sp.n_spill);
++        sp.vram_saved = sp.embd_vram_saved + (uint64_t) sp.n_spill * lay.layer_vram_saved - lay.stage_vram_cost;
++    } else {
++        sp.vram_saved = sp.embd_vram_saved;
++    }
++    sp.host_bytes = (sp.embd_host ? embd_raw : 0) + (uint64_t) sp.n_spill * lay.stage_bytes;
++
++    if (sp.host_bytes > 0 && host_avail > 0) {
++        const uint64_t ram_keep = 2 * kGiB;
++        const uint64_t ram_cap = req.resident_budget > 0
++                                     ? std::min(req.resident_budget, host_avail > ram_keep ? host_avail - ram_keep : 0)
++                                     : (host_avail > ram_keep ? host_avail - ram_keep : 0);
++        if (sp.host_bytes > ram_cap) {
++            err = "museglimmer: host offload needs " + std::to_string(sp.host_bytes >> 20) + " MiB pinned RAM (+ " +
++                  std::to_string(ram_keep >> 20) + " MiB reserve), only " + std::to_string(host_avail >> 20) + " MiB available";
++            return false;
++        }
++    }
++    return true;
++}
++
++void MuseGlimmerModel::spill_begin(cudaStream_t st) const {
++    if (spill_hosts_.empty()) return;
++    cudaEventRecord(spill_start_, st);
++    cudaStreamWaitEvent(spill_stream_, spill_start_, 0);
++    cudaMemcpyAsync(spill_stage_[0], spill_hosts_[0], spill_stage_bytes_, cudaMemcpyHostToDevice, spill_stream_);
++    cudaEventRecord(spill_ready_[0], spill_stream_);
++    if (spill_hosts_.size() > 1) {
++        cudaMemcpyAsync(spill_stage_[1], spill_hosts_[1], spill_stage_bytes_, cudaMemcpyHostToDevice, spill_stream_);
++        cudaEventRecord(spill_ready_[1], spill_stream_);
++    }
++}
++
++void MuseGlimmerModel::spill_wait(int spill_idx, cudaStream_t st) const {
++    if (spill_idx < 0) return;
++    cudaStreamWaitEvent(st, spill_ready_[spill_idx & 1], 0);
++}
++
++void MuseGlimmerModel::spill_release(int spill_idx, cudaStream_t st) const {
++    if (spill_idx < 0) return;
++    const size_t next = (size_t) spill_idx + 2;
++    if (next < spill_hosts_.size()) {
++        const int b = spill_idx & 1;
++        cudaEventRecord(spill_freed_[b], st);
++        cudaStreamWaitEvent(spill_stream_, spill_freed_[b], 0);
++        cudaMemcpyAsync(spill_stage_[b], spill_hosts_[next], spill_stage_bytes_, cudaMemcpyHostToDevice, spill_stream_);
++        cudaEventRecord(spill_ready_[b], spill_stream_);
++    }
++}
++
++void MuseGlimmerModel::spill_end(cudaStream_t st) const {
++    if (spill_hosts_.empty()) return;
++    cudaEventRecord(spill_join_, spill_stream_);
++    cudaStreamWaitEvent(st, spill_join_, 0);
++}
++
++bool MuseGlimmerModel::mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
++                                       Mat& m, std::string& err) {
++    namespace nvfp4p = basalt::kernels::nvfp4p;
++    const TensorRef* t = pack_.find(name + ".weight");
++    if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
++        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows || !nvfp4p::fits(rows, K)) {
++        err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
++        return false;
++    }
++    void* hp = nullptr;
++    if (cudaHostAlloc(&hp, t->bytes, cudaHostAllocMapped) != cudaSuccess || !hp) {
++        err = "out of pinned host memory loading " + name;
++        return false;
++    }
++    host_pinned_.push_back(hp);
++    embd_host_ = hp;
++    void* dp = nullptr;
++    if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || !dp) {
++        err = "cannot map pinned host memory for " + name;
++        return false;
++    }
++    core::LoadItem it;
++    it.file = file;
++    it.off = t->offset;
++    it.bytes = t->bytes;
++    it.host = static_cast<uint8_t*>(hp);
++    it.dev = nullptr;
++    reads.add(it);
++    m.w = static_cast<const uint8_t*>(dp);
++    m.rows = rows;
++    m.K = K;
++    host_weight_bytes_ += t->bytes;
++    m.scale = small_f32(name + ".scale", reads, file, err);
++    return m.scale != nullptr;
++}
++
++bool MuseGlimmerModel::mat_into_host(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
++                                     uint8_t* host_dst, const uint8_t* stage_dev, Mat& m, std::string& err) {
++    namespace nvfp4p = basalt::kernels::nvfp4p;
++    const TensorRef* t = pack_.find(name + ".weight");
++    if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
++        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows || !nvfp4p::fits(rows, K)) {
++        err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
++        return false;
++    }
++    core::LoadItem it;
++    it.file = file;
++    it.off = t->offset;
++    it.bytes = t->bytes;
++    it.host = host_dst;
++    it.dev = nullptr;
++    reads.add(it);
++    m.w = stage_dev;
++    m.rows = rows;
++    m.K = K;
++    host_weight_bytes_ += t->bytes;
++    m.scale = small_f32(name + ".scale", reads, file, err);
++    return m.scale != nullptr;
++}
++
++bool MuseGlimmerModel::mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
++                                    void* dev_dst, Mat& m, std::string& err) {
++    namespace nvfp4p = basalt::kernels::nvfp4p;
++    const TensorRef* t = pack_.find(name + ".weight");
++    if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
++        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows || !nvfp4p::fits(rows, K)) {
++        err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
++        return false;
++    }
++    core::LoadItem it;
++    it.file = file;
++    it.off = t->offset;
++    it.bytes = t->bytes;
++    it.dev = dev_dst;
++    it.device = load_dev_;
++    reads.add(it);
++    m.w = static_cast<const uint8_t*>(dev_dst);
++    m.rows = rows;
++    m.K = K;
++    weight_bytes_ += t->bytes;
++    m.scale = small_f32(name + ".scale", reads, file, err);
++    return m.scale != nullptr;
++}
++
++}  // namespace basalt::models::museglimmer
+diff --git a/src/models/museglimmer/spill.hpp b/src/models/museglimmer/spill.hpp
+new file mode 100644
+index 0000000..149c223
+--- /dev/null
++++ b/src/models/museglimmer/spill.hpp
+@@ -0,0 +1,43 @@
++// src/models/museglimmer/spill.hpp - single-card pinned host-RAM offload for Muse Glimmer: zero-copy mapped token_embd
++// and interleaved double-buffered PCIe layer streaming. When all weights and context fit on the card (24/32 GB GPUs),
++// the plan leaves everything on the card and allocates no host buffers or staging slots.
++#pragma once
++
++#include "basalt/model/adapter.hpp"
++#include "basalt/models/museglimmer/kernels.hpp"
++#include "models/museglimmer/pack.hpp"
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace basalt::models::museglimmer {
++
++/// Byte offsets of a layer's five NVFP4 projection matrices packed into one 4 KiB-aligned slab (used for both
++/// resident slabs, avoiding per-matrix 2 MiB allocator rounding, and the 2-slot PCIe staging ring).
++struct SpillLayout {
++    uint64_t off_qgkv = 0, off_o = 0, off_gate = 0, off_up = 0, off_down = 0;
++    uint64_t stage_bytes = 0;
++    uint64_t layer_vram_saved = 0;
++    uint64_t stage_vram_cost = 0;
++};
++
++struct SpillPlan {
++    bool embd_host = false;
++    int n_spill = 0;
++    std::vector<int> layer_order;   ///< layer l -> spill index 0 .. n_spill - 1, or -1 if resident on the card
++    uint64_t embd_vram_saved = 0;
++    uint64_t host_bytes = 0;
++    uint64_t vram_saved = 0;
++};
++
++SpillLayout make_spill_layout(const Geometry& g);
++uint64_t full_card_weight_bytes(const Pack& pack, const model::LoadRequest& req, int64_t want);
++std::vector<int> interleaved_spill_order(int n_layers, int n_spill);
++
++/// Shared planner for plan() and plan_memory(). Returns false with `err` set when host RAM or card VRAM cannot hold
++/// even a fully spilled layout.
++bool compute_spill_plan(const Pack& pack, const model::LoadRequest& req, uint64_t card_free, uint64_t host_avail,
++                        int64_t want, KvType kv, SpillPlan& sp, SpillLayout& lay, std::string& err);
++
++}  // namespace basalt::models::museglimmer
+diff --git a/tests/models/museglimmer/spill_test.cpp b/tests/models/museglimmer/spill_test.cpp
+new file mode 100644
+index 0000000..2efdff5
+--- /dev/null
++++ b/tests/models/museglimmer/spill_test.cpp
+@@ -0,0 +1,144 @@
++// tests/models/museglimmer/spill_test.cpp - CPU unit tests for Muse Glimmer single-card host-RAM offload planning
++// (mapped token_embd + interleaved double-buffered PCIe layer streaming).
++#include "models/museglimmer/spill.hpp"
++
++#include "basalt/kernels/nvfp4_planes.hpp"
++
++#include <cstdio>
++#include <string>
++#include <vector>
++
++using namespace basalt;
++namespace mg = basalt::models::museglimmer;
++
++namespace {
++
++int g_failures = 0;
++void check(bool ok, const char* what) {
++    if (!ok) {
++        std::printf("FAIL: %s\n", what);
++        ++g_failures;
++    }
++}
++
++constexpr uint64_t kGiB = 1ull << 30;
++constexpr uint64_t kMiB = 1ull << 20;
++
++mg::Pack make_synthetic_pack(bool with_drafter) {
++    namespace nvfp4p = basalt::kernels::nvfp4p;
++    mg::Pack p;
++    mg::Geometry& g = p.geo;
++    g.n_layers = 52;
++    g.n_embd = 6656;
++    g.n_ff = 19968;
++    g.n_head = 32;
++    g.n_kv = 2;
++    g.hd = 128;
++    g.window = 2048;
++    g.n_vocab = 202048;
++    g.context_length = 1048576;
++    g.swa.assign(52, true);
++    for (int l = 3; l < 52; l += 4) g.swa[(size_t) l] = false;
++    const int64_t Vr = g.vocab_rows();
++    auto add = [&](const std::string& name, int type, uint64_t bytes) {
++        mg::TensorRef r;
++        r.type = type;
++        r.bytes = bytes;
++        p.tensors.emplace(name, r);
++    };
++    add("token_embd.weight", 45, (uint64_t) nvfp4p::bytes(Vr, g.n_embd));
++    add("output.weight", 45, (uint64_t) nvfp4p::bytes(Vr, g.n_embd));
++    add("output_norm.weight", 30, (uint64_t) g.n_embd * 2);
++    // Vision tensors that must NOT be counted in card VRAM weights
++    add("v.blk.0.attn_qkv.weight", 46, 1700ull * kMiB);
++    if (with_drafter) {
++        g.draft.layers = 5;
++        g.draft.block = 16;
++        g.draft.n_head = 32;
++        g.draft.n_kv = 2;
++        g.draft.hd = 128;
++        g.draft.n_ff = 19968;
++        g.draft.conv_group = 64;
++        g.draft.rank = 256;
++        g.draft.window = 2048;
++        add("dflash.blk.0.attn_q.weight", 45, 1780ull * kMiB);
++    }
++    return p;
++}
++
++}  // namespace
++
++int main() {
++    // 1. Interleaved layer ordering invariants
++    {
++        const auto none = mg::interleaved_spill_order(52, 0);
++        int count = 0;
++        for (int v : none) count += (v >= 0);
++        check(count == 0, "n_spill=0 marks no layers");
++
++        const auto ten = mg::interleaved_spill_order(52, 10);
++        int seen = 0, last_idx = -1;
++        for (int l = 0; l < 52; ++l) {
++            if (ten[(size_t) l] >= 0) {
++                check(ten[(size_t) l] == seen, "spill indices strictly increase in layer order");
++                if (last_idx >= 0) check(l - last_idx >= 4, "interleaved spacing leaves VRAM layers between spills");
++                last_idx = l;
++                ++seen;
++            }
++        }
++        check(seen == 10 && ten[0] == -1, "n_spill=10 marks 10 layers and leaves layer 0 on card");
++
++        const auto all = mg::interleaved_spill_order(52, 52);
++        bool all_ok = true;
++        for (int l = 0; l < 52; ++l) all_ok &= (all[(size_t) l] == l);
++        check(all_ok, "n_spill=52 marks every layer 0..51");
++    }
++
++    // 2. 32 GB card: zero offload (leaves 24/32 GB GPUs untouched)
++    {
++        const mg::Pack pack = make_synthetic_pack(true);
++        model::LoadRequest req;
++        req.draft = true;
++        req.sessions = 1;
++        mg::SpillPlan sp;
++        mg::SpillLayout lay;
++        std::string err;
++        const bool ok = mg::compute_spill_plan(pack, req, 31ull * kGiB, 64ull * kGiB, 65536, mg::KvType::I8, sp, lay, err);
++        check(ok && !sp.embd_host && sp.n_spill == 0 && sp.host_bytes == 0, "32 GB card keeps 100% of weights on card");
++    }
++
++    // 3. 16 GB card with DFlash-2 + 64K int8 KV: maps token_embd + spills overflow layers cleanly
++    {
++        const mg::Pack pack = make_synthetic_pack(true);
++        model::LoadRequest req;
++        req.draft = true;
++        req.sessions = 1;
++        req.vram_reserve_given = true;
++        req.vram_reserve_mib = 384;
++        mg::SpillPlan sp;
++        mg::SpillLayout lay;
++        std::string err;
++        const bool ok = mg::compute_spill_plan(pack, req, 15500ull * kMiB, 22ull * kGiB, 65536, mg::KvType::I8, sp, lay, err);
++        check(ok && sp.embd_host && sp.n_spill > 0 && sp.n_spill < 20, "16 GB card fits DFlash-2 + 64K int8 with partial spill");
++        check(sp.vram_saved > 2ull * kGiB, "net VRAM saved accounts for 2-slot staging cost");
++        // Verify v.* vision tensor (1700 MiB) was excluded from full_card_weight_bytes
++        const uint64_t fw = mg::full_card_weight_bytes(pack, req, 65536);
++        check(fw < 17ull * kGiB, "full_card_weight_bytes excludes host-staged vision tensors");
++    }
++
++    // 4. Tight host RAM guard refuses cleanly instead of over-pinning
++    {
++        const mg::Pack pack = make_synthetic_pack(true);
++        model::LoadRequest req;
++        req.draft = true;
++        req.sessions = 1;
++        mg::SpillPlan sp;
++        mg::SpillLayout lay;
++        std::string err;
++        const bool ok = mg::compute_spill_plan(pack, req, 15500ull * kMiB, 3ull * kGiB, 65536, mg::KvType::I8, sp, lay, err);
++        check(!ok && !err.empty(), "insufficient host RAM refuses cleanly with message");
++    }
++
++    std::printf("%s\n", g_failures ? "FAILED" : "all ok");
++    return g_failures ? 1 : 0;
++}

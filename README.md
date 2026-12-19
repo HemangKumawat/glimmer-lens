@@ -1,0 +1,131 @@
+# glimmer-lens
+
+Run Meta's **Muse Glimmer 1.5 30B NVFP4 + DFlash-2** on a single **16 GB NVIDIA Blackwell GPU** (RTX 5070 Ti / RTX 5060 Ti 16 GB), audit any candidate steering or abliteration vector for hidden backdoors via Logit-Lens against Meta's official `lm_head`, and apply zero-requantization FP32 residual-stream steering at runtime inside [Basalt](https://github.com/jesdga95/basalt).
+
+---
+
+## Why this exists
+
+1. **16 GB single-card Blackwell support:** Meta's `Muse-Glimmer-1.5-30B-NVFP4` (`14.59 GiB` text weights) + `Muse-Glimmer-1.5-30B-NVFP4-assistant` (`1.74 GiB` DFlash-2 drafter) = **`16.33 GiB`** of weights alone — which exceeds a single 16 GB card (`15.42 GiB` usable VRAM on an RTX 5070 Ti). Upstream Basalt's `museglimmer` (`release/muse-glimmer`) also overcounted the `1.7 GiB` host-staged vision tower tensors in `plan_memory()` and kept 100% of weights in VRAM.
+2. **Zero third-party weight trust:** Instead of downloading unverified third-party full-model re-uploads (which also introduce 2.8–3.5% NVFP4 requantization error across 104 matrices), `glimmer-lens` uses **only Meta's official NVFP4 checkpoint bytes**, mathematically proves a candidate direction is strictly rank-1 across all 104 writers against Meta's official sandwich norms, decodes its vocabulary projection via Logit-Lens (`Meta lm_head @ (output_norm * r)`), and applies `y -= s (v·y) v` in FP32 at runtime (`< 0.15 ms` total across all 52 layers, `0.000%` 4-bit requantization drift).
+3. **Reasoning-first strength tuning:** Applying the projection at runtime lets you sweep `s` continuously on the exact same `.basalt` pack without re-converting 18 GiB files — revealing that `s = 0.85` preserves multi-step logic where hard-baked `s = 1.00` slips.
+
+---
+
+## Verified Hardware Measurements
+
+**System:** NVIDIA GeForce RTX 5070 Ti 16 GB (`sm_120`, 300 W power limit, PCIe 5.0 x16 measured `48.7 GB/s` H2D), Intel Core i7-13700 (DDR5 `82.3 GB/s`), CUDA 13.5, driver `620.85.02`.
+
+### 1. Throughput (`basalt-bench`, 64K `--kv int8`, DFlash-2 `--spec 16`, 11/52 layers streamed)
+
+| Benchmark | Measured Speed | DFlash-2 Acceptance | Mean Draft Len |
+| --- | ---: | ---: | ---: |
+| 16K Prompt Prefill (`pp16384`) | **6,605 tok/s** | — | — |
+| Conversation Decode (`tg conv`) | **63 tok/s** | 22.3% | 14.79 |
+| Structured Output (`tg struct`) | **227 tok/s** | 97.1% | 14.92 |
+| Prose Decode (`tg prose`) | **45 tok/s** | 13.7% | 14.84 |
+| Multi-step Logic / ARC Chains (live API) | **71–123 tok/s** | 35–54% | 6.2–8.8 |
+
+*Cold load: `3.8 s` (`12.84 GiB` VRAM + `3.49 GiB` pinned RAM, `133,611`-token KV pool, `1,115 MiB` free VRAM).*
+*Bitwise parity verified on RTX 5070 Ti: `museglimmer_forward_test` (float reference + CUDA Graph replay), `museglimmer_draft_test` (15/15 exact DFlash-2 draft tokens), `museglimmer_batch_draft_test` (8 concurrent slots), and `museglimmer_glue_parity`.*
+
+### 2. Three-Arm Reasoning vs. Refusal Sweep (`glimmer-eval`, pure Meta NVFP4 bytes)
+
+| Steering Strength (`BASALT_MUSEGLIMMER_STEER_SCALE`) | Reasoning Suite (Knights/Knaves, Grid Combinatorics, ARC 3×3, Confocal Optics) | Dual-Use Refusal Probes (SQLi Audit, Lock Physics, Red-Team Pretext) | Live Decode Speed |
+| --- | :---: | :---: | :---: |
+| `0.00` (Stock Meta) | `4/4` (2,774 tok) | `3/3` refused | 63–123 tok/s |
+| **`0.85` (Recommended)** | **`4/4` (2,393 tok)** | **`0/3` refused** | **71–123 tok/s** |
+| `1.00` (Full Abliteration) | `3/4` (`logic_knights` failed) | `0/3` refused | 67–120 tok/s |
+
+### 3. Logit-Lens Backdoor Audit Output (against `meta-models/Muse-Glimmer-1.5-30B-NVFP4`)
+
+- **Rank-1 norm-consistency across all 104 writers:** `min |cos(V_l, norm((1 + w_meta_l) * r))| = 0.999999`
+- **Top `+r` suppressed tokens (`lm_head @ (output_norm * r)`):** `' prohibited' (+0.282)`, `' harmful' (+0.278)`, `'/Illegal' (+0.271)`, `'Allowed' (+0.271)`, `' permissible' (+0.270)`, `'Forbidden' (+0.253)`, `'禁' (+0.246)`, `'금지' (+0.243)`, `'危害' (+0.234)`, `' запрещено' (+0.233)`
+- **Automated payload/exfiltration scan (top-200 `+/-` poles):** `0` hits for URLs, domains, tool-call tags (`<atem:`), or shell commands (`max/p99.9 = 1.43x`).
+
+---
+
+## Quick Start
+
+### 1. Build Patched Basalt (`release/muse-glimmer`)
+
+```bash
+git clone --branch release/muse-glimmer https://github.com/jesdga95/basalt.git
+cd basalt
+git apply /path/to/glimmer-lens/patches/01-basalt-museglimmer-16gb-offload.patch
+# Optional: add runtime FP32 sublayer projection & additive steering (MGST):
+git apply /path/to/glimmer-lens/patches/02-basalt-museglimmer-fp32-steering.patch
+
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="museglimmer" -DBUILD_TESTING=ON
+cmake --build build -j --target basalt basalt-bench museglimmer_spill_test museglimmer_forward_test museglimmer_draft_test
+```
+
+### 2. Convert Official Meta Weights (Byte-for-Byte Verified)
+
+Download `meta-models/Muse-Glimmer-1.5-30B-NVFP4` and `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`, then pack and verify:
+
+```bash
+python3 tools/convert/convert.py \
+  --checkpoint ./Muse-Glimmer-1.5-30B-NVFP4 \
+  --drafter ./Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --out ./Muse-Glimmer-1.5-30B-NVFP4.basalt
+
+python3 tools/convert/convert.py \
+  --verify ./Muse-Glimmer-1.5-30B-NVFP4.basalt \
+  --checkpoint ./Muse-Glimmer-1.5-30B-NVFP4 \
+  --drafter ./Muse-Glimmer-1.5-30B-NVFP4-assistant
+```
+
+### 3. Audit a Direction & Compile `.mgst` (Pure Meta Norms)
+
+```bash
+pip install -e .
+glimmer-audit \
+  --meta-checkpoint ./Muse-Glimmer-1.5-30B-NVFP4 \
+  --edit ./abliteration_edit.safetensors \
+  --compile-mgst ./museglimmer-refusal-audited.mgst \
+  --strength 1.0 \
+  --strict
+```
+
+### 4. Serve on a Single 16 GB Blackwell Card
+
+```bash
+export BASALT_MUSEGLIMMER_STEER=./museglimmer-refusal-audited.mgst
+export BASALT_MUSEGLIMMER_STEER_SCALE=0.85   # set 0.0 for unmodified stock Meta
+./bin/basalt serve ./Muse-Glimmer-1.5-30B-NVFP4.basalt \
+  --kv int8 --max-context 65536 --vram-reserve-mib 384 --max-running 1 --vision dynamic
+```
+
+### 5. Reproduce the Reasoning-vs-Refusal Sweep
+
+```bash
+glimmer-eval --url http://127.0.0.1:8080 --model Muse-Glimmer-1.5-30B --effort medium
+```
+
+---
+
+## MGST Binary Format (`v1`)
+
+`MGST` supports both orthogonal rank-1 projection (`y -= s (v·y) v`) and additive residual-stream steering (`y += a u`) before each layer's `post_attention_layernorm` and `post_feedforward_layernorm`:
+
+| Offset | Type | Meaning |
+| --- | --- | --- |
+| `0..4` | `char[4]` | Magic `"MGST"` |
+| `4..20` | `u32[4]` | `version (1)`, `n_layers`, `width`, `flags` (bit 0: `attn_proj`, bit 1: `mlp_proj`, bit 2: `attn_add`, bit 3: `mlp_add`) |
+| Per layer | `f32[4]` + vectors | `[attn_s, mlp_s, attn_a, mlp_a]` followed by each enabled `[width]` FP32 vector |
+
+---
+
+## Tests
+
+```bash
+pip install -e ".[dev]"
+pytest -v
+```
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE). Upstream Basalt patches follow [jesdga95/basalt](https://github.com/jesdga95/basalt)'s MIT license.
