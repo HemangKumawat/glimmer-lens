@@ -1,8 +1,8 @@
 diff --git a/include/basalt/models/museglimmer/kernels.hpp b/include/basalt/models/museglimmer/kernels.hpp
-index 6d801c051..d46ffde5f 100644
+index 6d801c051..f5f9ce378 100644
 --- a/include/basalt/models/museglimmer/kernels.hpp
 +++ b/include/basalt/models/museglimmer/kernels.hpp
-@@ -205,4 +205,30 @@ void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mul
+@@ -205,4 +205,32 @@ void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mul
  void project_steer_rows(float* y, const float* v_proj, float proj_s, const float* v_add, float add_s, int rows, int width,
                          void* stream);
  
@@ -23,6 +23,8 @@ index 6d801c051..d46ffde5f 100644
 +    int32_t count = 0;
 +    uint32_t idx[kMaxNeuronEdits] = {};
 +    float gain[kMaxNeuronEdits] = {};
++    float* trace_raw = nullptr;   ///< optional device [kMaxNeuronEdits] pre-edit SwiGLU activation of last row
++    float* trace_eff = nullptr;   ///< optional device [kMaxNeuronEdits] post-edit SwiGLU activation of last row
 +};
 +
 +/// Multi-rank FP32 sublayer orthogonal projection + additive steering reading live config from device memory.
@@ -34,10 +36,10 @@ index 6d801c051..d46ffde5f 100644
 +
  }  // namespace basalt::models::museglimmer
 diff --git a/src/models/museglimmer/kernels/glue.cu b/src/models/museglimmer/kernels/glue.cu
-index 7736701e4..fdca75d52 100644
+index 7736701e4..e05f41261 100644
 --- a/src/models/museglimmer/kernels/glue.cu
 +++ b/src/models/museglimmer/kernels/glue.cu
-@@ -279,6 +279,95 @@ __global__ void __launch_bounds__(kThreads) project_steer_kernel(float* __restri
+@@ -279,6 +279,100 @@ __global__ void __launch_bounds__(kThreads) project_steer_kernel(float* __restri
      }
  }
  
@@ -105,11 +107,16 @@ index 7736701e4..fdca75d52 100644
 +    if ((int64_t) col >= n_ff) return;
 +    const float g = cfg->gain[i];
 +    uint16_t* cell = act_h + (size_t) blockIdx.x * (size_t) n_ff + col;
++    const float raw = __bfloat162float(__ushort_as_bfloat16(*cell));
++    const float eff = (g == 0.f) ? 0.f : (g == 1.f ? raw : raw * g);
 +    if (g == 0.f) {
 +        *cell = 0u;
-+    } else {
-+        const float v = __bfloat162float(__ushort_as_bfloat16(*cell)) * g;
-+        *cell = __bfloat16_as_ushort(__float2bfloat16(v));
++    } else if (g != 1.f) {
++        *cell = __bfloat16_as_ushort(__float2bfloat16(eff));
++    }
++    if (blockIdx.x == gridDim.x - 1) {
++        if (cfg->trace_raw) cfg->trace_raw[i] = raw;
++        if (cfg->trace_eff) cfg->trace_eff[i] = eff;
 +    }
 +}
 +
@@ -133,7 +140,7 @@ index 7736701e4..fdca75d52 100644
  }  // namespace
  
  void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
-@@ -331,4 +420,26 @@ void project_steer_rows(float* y, const float* v_proj, float proj_s, const float
+@@ -331,4 +425,26 @@ void project_steer_rows(float* y, const float* v_proj, float proj_s, const float
      check("project_steer_rows");
  }
  
@@ -161,7 +168,7 @@ index 7736701e4..fdca75d52 100644
 +
  }  // namespace basalt::models::museglimmer
 diff --git a/src/models/museglimmer/model.hpp b/src/models/museglimmer/model.hpp
-index c7b948e2a..db5a8a5c1 100644
+index c7b948e2a..390f9f2bf 100644
 --- a/src/models/museglimmer/model.hpp
 +++ b/src/models/museglimmer/model.hpp
 @@ -16,6 +16,7 @@
@@ -196,18 +203,20 @@ index c7b948e2a..db5a8a5c1 100644
  };
  
  /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
-@@ -107,6 +117,10 @@ public:
+@@ -107,6 +117,12 @@ public:
      uint64_t position_bytes(int card = -1) const;
      /// Single-card pinned host-RAM offload: mapped token_embd and interleaved double-buffered PCIe layer streaming.
      bool embd_on_host() const { return embd_host_ != nullptr; }
 +    bool has_steer() const { return steer_enabled_; }
++    bool has_telemetry() const { return !telem_path_.empty(); }
 +    void reload_steer_if_changed() const;
++    void publish_telemetry(cudaStream_t st, int32_t last_token) const;
 +    void set_probe_sink(const ProbeSink* sink) { probe_sink_ = sink; }
 +    const ProbeSink* probe_sink() const { return probe_sink_; }
      bool has_spill() const { return !spill_hosts_.empty(); }
      int spill_layers() const { return (int) spill_hosts_.size(); }
      void spill_begin(cudaStream_t st) const;
-@@ -123,6 +137,7 @@ private:
+@@ -123,6 +139,7 @@ private:
      bool mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst,
                        Mat& m, std::string& err);
      bool load_steer_file(const std::string& path, std::string& err);
@@ -215,7 +224,7 @@ index c7b948e2a..db5a8a5c1 100644
      float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
      // drafter_load.cpp
      bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
-@@ -177,6 +192,13 @@ private:
+@@ -177,6 +194,21 @@ private:
      std::vector<uint8_t*> spill_hosts_;
      uint64_t spill_stage_bytes_ = 0;
      uint64_t host_weight_bytes_ = 0;
@@ -225,6 +234,14 @@ index c7b948e2a..db5a8a5c1 100644
 +    mutable std::mutex steer_mu_;
 +    mutable int64_t steer_mtime_ns_ = 0;
 +    mutable int64_t steer_last_check_ms_ = 0;
++    std::string telem_path_;
++    float* telem_raw_dev_ = nullptr;
++    float* telem_eff_dev_ = nullptr;
++    float* telem_raw_host_ = nullptr;
++    float* telem_eff_host_ = nullptr;
++    mutable std::vector<NeuronEditsDev> steer_neurons_host_;
++    mutable uint64_t telem_seq_ = 0;
++    mutable int64_t telem_last_ms_ = 0;
 +    const ProbeSink* probe_sink_ = nullptr;
  };
  
@@ -282,10 +299,10 @@ index 85af5fa39..23d8ff38d 100644
          if (l + 1 < g.n_layers) attn_input(l + 1);
          for (int j = 0; j < kTaps; ++j)
 diff --git a/src/models/museglimmer/session_forward.cpp b/src/models/museglimmer/session_forward.cpp
-index 8664ed451..742b262a1 100644
+index 8664ed451..9ae459e4f 100644
 --- a/src/models/museglimmer/session_forward.cpp
 +++ b/src/models/museglimmer/session_forward.cpp
-@@ -37,11 +37,16 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
+@@ -37,24 +37,37 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
  
  bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
                        bool tree) {
@@ -295,14 +312,39 @@ index 8664ed451..742b262a1 100644
          cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
      const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
      if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
+-    auto it = graphs_.find(key);
+-    if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
+-    if (direct_.insert(key).second) {   // a shape's first window runs direct
 +    if (m_.probe_sink() != nullptr) {
-+        body(rows, head, keys, logits_, tree);
-+        return check(err);
+         body(rows, head, keys, logits_, tree);
+         return check(err);
+     }
++    auto it = graphs_.find(key);
++    if (it != graphs_.end()) {
++        const bool ok = it->second.launch(stream_, err) && check(err);
++        if (ok && m_.has_telemetry() && rows > 0) m_.publish_telemetry(stream_, tokens[rows - 1]);
++        return ok;
 +    }
-     auto it = graphs_.find(key);
-     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
-     if (direct_.insert(key).second) {   // a shape's first window runs direct
-@@ -166,8 +171,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
++    if (direct_.insert(key).second) {   // a shape's first window runs direct
++        body(rows, head, keys, logits_, tree);
++        const bool ok = check(err);
++        if (ok && m_.has_telemetry() && rows > 0) m_.publish_telemetry(stream_, tokens[rows - 1]);
++        return ok;
++    }
+     core::CapturedGraph gr;
+     if (!gr.begin(stream_, err)) return false;
+     body(rows, head, keys, logits_, tree);
+     if (!gr.end(stream_, err)) return false;
+     if (!gr.launch(stream_, err)) return false;
+     graphs_.emplace(key, std::move(gr));
+-    return check(err);
++    const bool ok = check(err);
++    if (ok && m_.has_telemetry() && rows > 0) m_.publish_telemetry(stream_, tokens[rows - 1]);
++    return ok;
+ }
+ 
+ bool Session::check(std::string& err) {
+@@ -166,8 +179,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
          a.tree = p.tree;
          attn_rows(a, qd, rows, st);
          product(x, w.o, x.tmp, E, rows, x.act, st);
@@ -312,7 +354,7 @@ index 8664ed451..742b262a1 100644
          // the post-attention norm and residual, then the MLP's input
          add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
          // the MLP: gate and up in one call, their SwiGLU out as the down product's bf16 rows
-@@ -182,9 +186,9 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
+@@ -182,9 +194,9 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
              c.act_out = x.act_h;
              wg::gemm(c, x.act, rows, x.ws, st);
          }
@@ -324,7 +366,7 @@ index 8664ed451..742b262a1 100644
          FfnEnd fe;
          fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
          if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-@@ -193,6 +197,10 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
+@@ -193,6 +205,10 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
              fe.next_w = m_.output_norm(), fe.xn = x.xn;
          }
          ffn_end(fe, rows, E, st);
@@ -336,10 +378,10 @@ index 8664ed451..742b262a1 100644
          for (int j = 0; j < kTaps; ++j) {
              if (kTapLayers[j] != l) continue;
 diff --git a/src/models/museglimmer/steer.cpp b/src/models/museglimmer/steer.cpp
-index e3fb55704..2600f8925 100644
+index e3fb55704..2bb5533c3 100644
 --- a/src/models/museglimmer/steer.cpp
 +++ b/src/models/museglimmer/steer.cpp
-@@ -1,20 +1,107 @@
+@@ -1,20 +1,149 @@
 -// src/models/museglimmer/steer.cpp - loads optional MGST v1 FP32 residual-stream projection and additive steering
 -// vectors for Muse Glimmer sublayers (applied in FP32 before post_attn / post_ffw norms; zero impact when unset).
 +// src/models/museglimmer/steer.cpp - loads and hot-reloads MGST v1/v2 FP32 multi-rank sublayer projection,
@@ -394,6 +436,32 @@ index e3fb55704..2600f8925 100644
 +    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 +}
 +
++int64_t wall_now_us() {
++    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
++}
++
++struct TelemetryHeader {
++    char magic[4];        // "MGTL"
++    uint32_t version;     // 1
++    uint64_t seq;
++    int64_t ts_us;
++    uint32_t n_layers;
++    uint32_t max_edits;
++    int32_t last_token;
++    uint32_t reserved;
++    int64_t steer_mtime_ns;
++    uint64_t pad[2];
++};
++
++struct TelemetryLayer {
++    uint32_t count;
++    uint32_t pad;
++    uint32_t idx[kMaxNeuronEdits];
++    float gain[kMaxNeuronEdits];
++    float raw[kMaxNeuronEdits];
++    float eff[kMaxNeuronEdits];
++};
++
 +}  // namespace
 +
  bool MuseGlimmerModel::load_steer_file(const std::string& path, std::string& err) {
@@ -436,6 +504,22 @@ index e3fb55704..2600f8925 100644
 +        }
 +    }
 +    load_dev_ = device_;
++    steer_neurons_host_.assign((size_t) nl, NeuronEditsDev{});
++    if (const char* tp = std::getenv("BASALT_MUSEGLIMMER_TELEMETRY"); tp && *tp) {
++        const size_t n_floats = (size_t) nl * (size_t) kMaxNeuronEdits;
++        telem_raw_dev_ = (float*) device_buf(n_floats * 4);
++        telem_eff_dev_ = (float*) device_buf(n_floats * 4);
++        if (telem_raw_dev_ && telem_eff_dev_ &&
++            cudaHostAlloc(&telem_raw_host_, n_floats * 4, cudaHostAllocDefault) == cudaSuccess &&
++            cudaHostAlloc(&telem_eff_host_, n_floats * 4, cudaHostAllocDefault) == cudaSuccess) {
++            host_pinned_.push_back(telem_raw_host_);
++            host_pinned_.push_back(telem_eff_host_);
++            cudaMemset(telem_raw_dev_, 0, n_floats * 4);
++            cudaMemset(telem_eff_dev_, 0, n_floats * 4);
++            telem_path_ = tp;
++            basalt::log::info("basalt museglimmer", "telemetry: live neuron snapshot enabled at %s", tp);
++        }
++    }
 +    steer_path_ = path;
 +    if (!upload_steer_file(path, err)) return false;
 +    bool ok = false;
@@ -449,7 +533,7 @@ index e3fb55704..2600f8925 100644
      std::ifstream f(path, std::ios::binary);
      if (!f) {
          err = "cannot open steer file " + path;
-@@ -27,70 +114,178 @@ bool MuseGlimmerModel::load_steer_file(const std::string& path, std::string& err
+@@ -27,70 +156,226 @@ bool MuseGlimmerModel::load_steer_file(const std::string& path, std::string& err
      f.read(reinterpret_cast<char*>(&nl), 4);
      f.read(reinterpret_cast<char*>(&width), 4);
      f.read(reinterpret_cast<char*>(&flags), 4);
@@ -619,6 +703,11 @@ index e3fb55704..2600f8925 100644
 +            }
 +        }
 +
++        if (telem_raw_dev_ && telem_eff_dev_) {
++            neur_cfg.trace_raw = telem_raw_dev_ + (size_t) l * kMaxNeuronEdits;
++            neur_cfg.trace_eff = telem_eff_dev_ + (size_t) l * kMaxNeuronEdits;
++        }
++        if (l < steer_neurons_host_.size()) steer_neurons_host_[l] = neur_cfg;
 +        if (core::device_copy(w.steer_attn_dev, &attn_cfg, sizeof(attn_cfg), cudaMemcpyHostToDevice) != cudaSuccess ||
 +            core::device_copy(w.steer_mlp_dev, &mlp_cfg, sizeof(mlp_cfg), cudaMemcpyHostToDevice) != cudaSuccess ||
 +            core::device_copy(w.neuron_edits_dev, &neur_cfg, sizeof(neur_cfg), cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -678,6 +767,49 @@ index e3fb55704..2600f8925 100644
 +        steer_mtime_ns_ = mt;
 +    } else {
 +        basalt::log::warn("basalt museglimmer", "steer: hot-reload skipped (%s)", err.c_str());
++    }
++}
++
++void MuseGlimmerModel::publish_telemetry(cudaStream_t st, int32_t last_token) const {
++    if (telem_path_.empty() || !telem_raw_dev_ || !telem_eff_dev_) return;
++    const int64_t now = steady_now_ms();
++    if (now - telem_last_ms_ < 33) return;  // cap at ~30 Hz (zero tok/s impact!)
++    telem_last_ms_ = now;
++    const int nl = pack_.geo.n_layers;
++    const size_t n_floats = (size_t) nl * (size_t) kMaxNeuronEdits;
++    if (cudaMemcpyAsync(telem_raw_host_, telem_raw_dev_, n_floats * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
++        cudaMemcpyAsync(telem_eff_host_, telem_eff_dev_, n_floats * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess)
++        return;
++    if (cudaStreamSynchronize(st) != cudaSuccess) return;
++    std::vector<uint8_t> frame(sizeof(TelemetryHeader) + (size_t) nl * sizeof(TelemetryLayer), 0);
++    auto* h = reinterpret_cast<TelemetryHeader*>(frame.data());
++    std::memcpy(h->magic, "MGTL", 4);
++    h->version = 1;
++    h->seq = ++telem_seq_;
++    h->ts_us = wall_now_us();
++    h->n_layers = (uint32_t) nl;
++    h->max_edits = (uint32_t) kMaxNeuronEdits;
++    h->last_token = last_token;
++    h->steer_mtime_ns = steer_mtime_ns_;
++    auto* layers_out = reinterpret_cast<TelemetryLayer*>(frame.data() + sizeof(TelemetryHeader));
++    for (int l = 0; l < nl; ++l) {
++        const NeuronEditsDev& src = steer_neurons_host_[(size_t) l];
++        TelemetryLayer& dst = layers_out[(size_t) l];
++        dst.count = (uint32_t) src.count;
++        if (src.count > 0) {
++            std::memcpy(dst.idx, src.idx, (size_t) src.count * 4);
++            std::memcpy(dst.gain, src.gain, (size_t) src.count * 4);
++            std::memcpy(dst.raw, telem_raw_host_ + (size_t) l * kMaxNeuronEdits, (size_t) src.count * 4);
++            std::memcpy(dst.eff, telem_eff_host_ + (size_t) l * kMaxNeuronEdits, (size_t) src.count * 4);
++        }
++    }
++    const std::string tmp = telem_path_ + ".tmp";
++    std::ofstream of(tmp, std::ios::binary | std::ios::trunc);
++    if (of) {
++        of.write(reinterpret_cast<const char*>(frame.data()), (std::streamsize) frame.size());
++        of.close();
++        std::error_code ec;
++        std::filesystem::rename(tmp, telem_path_, ec);
 +    }
 +}
 +

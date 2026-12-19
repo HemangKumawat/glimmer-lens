@@ -132,6 +132,28 @@ glimmer-rewire --out ./active.mgst \
 glimmer-bench --url http://127.0.0.1:8080 --model muse-glimmer-1.5 --effort high
 ```
 
+### 7. Live Real-Time Neuron-Firing Microscope UI (`glimmer-ui`)
+
+Enable Basalt's zero-overhead 30 Hz SwiGLU telemetry snapshot alongside `active.mgst`:
+
+```bash
+export BASALT_MUSEGLIMMER_STEER=./active.mgst
+export BASALT_MUSEGLIMMER_STEER_SCALE=1.0
+export BASALT_MUSEGLIMMER_TELEMETRY=/dev/shm/basalt-museglimmer-telemetry.bin
+```
+
+Then start the zero-dependency live Microscope UI (SSE real-time firing meters + sparklines, Logit-Lens vocabulary DNA inspector, live `<0.2 ms` per-neuron & subspace sliders, interactive prompt playground, and one-click `Restore Verified Best`):
+
+```bash
+glimmer-ui \
+  --bind 127.0.0.1 --port 8085 \
+  --atlas ./atlas.json \
+  --base-mgst ./museglimmer-refusal-audited.mgst \
+  --active-mgst ./active.mgst \
+  --telemetry /dev/shm/basalt-museglimmer-telemetry.bin \
+  --init-watch
+```
+
 ---
 
 ## MGST Binary Format (`v1` & `v2`)
