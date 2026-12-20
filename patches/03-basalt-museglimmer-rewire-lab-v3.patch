@@ -1,0 +1,1888 @@
+diff --git a/include/basalt/models/museglimmer/kernels.hpp b/include/basalt/models/museglimmer/kernels.hpp
+index 6d801c051..f7769a3c5 100644
+--- a/include/basalt/models/museglimmer/kernels.hpp
++++ b/include/basalt/models/museglimmer/kernels.hpp
+@@ -205,4 +205,68 @@ void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mul
+ void project_steer_rows(float* y, const float* v_proj, float proj_s, const float* v_add, float add_s, int rows, int width,
+                         void* stream);
+ 
++constexpr int kMaxSteerProj = 8;
++constexpr int kMaxNeuronEdits = 64;
++constexpr int kMaxSteerHeads = 128;
++constexpr int kMaxLoreftRank = 4;
++constexpr uint32_t kPhasePrefill = 1u;
++constexpr uint32_t kPhaseDecode = 2u;
++constexpr uint32_t kPhaseAll = 3u;
++
++/// Device-resident per-sublayer steering config (MGST v1/v2/v3; fixed pointers so CUDA Graphs survive live hot-reload).
++struct SteerSublayerDev {
++    int32_t n_proj = 0;
++    float proj_scales[kMaxSteerProj] = {};
++    float add_scale = 0.f;
++    const float* proj_bank = nullptr;   ///< [capacity][width] orthonormal FP32 device vectors
++    const float* add_vec = nullptr;     ///< [width] FP32 device vector
++    // MGST v3: conditional / phase-gated steering (CAST + SEAL)
++    uint32_t phase_mask = kPhaseAll;
++    uint32_t cond_slot_mask = 0u;       ///< bit k -> proj[k], bit 8 -> add, bit 9 -> loreft
++    float cond_tau = 0.f;
++    float cond_beta = 0.f;              ///< > 0 enables sigmoid(beta * (cos(x_ref, cond_vec) - tau)) gate
++    const float* cond_vec = nullptr;    ///< [width] unit FP32 condition vector
++    // MGST v3: low-rank FP32 affine subspace intervention (LoReFT: y += scale * gate * R^T (W y + b - R y))
++    int32_t loreft_rank = 0;
++    float loreft_scale = 0.f;
++    float loreft_b[kMaxLoreftRank] = {};
++    const float* loreft_R = nullptr;    ///< [kMaxLoreftRank][width] orthonormal rows
++    const float* loreft_W = nullptr;    ///< [kMaxLoreftRank][width] linear map rows
++};
++
++/// Device-resident sparse surgical SwiGLU MLP neuron gain/ablation edits with optional CAST condition/phase gating.
++struct NeuronEditsDev {
++    int32_t count = 0;
++    uint32_t idx[kMaxNeuronEdits] = {};
++    float gain[kMaxNeuronEdits] = {};
++    float* trace_raw = nullptr;         ///< optional device [kMaxNeuronEdits] pre-edit SwiGLU activation of last row
++    float* trace_eff = nullptr;         ///< optional device [kMaxNeuronEdits] post-edit SwiGLU activation of last row
++    uint32_t phase_mask = kPhaseAll;
++    float cond_tau = 0.f;
++    float cond_beta = 0.f;
++    const float* cond_vec = nullptr;    ///< [width] optional unit FP32 condition vector
++};
++
++/// Device-resident per-head attention output scaling right before o_proj (Thought Anchors / deference heads).
++struct HeadGainsDev {
++    int32_t enabled = 0;
++    float gain[kMaxSteerHeads] = {};
++};
++
++/// Multi-rank FP32 sublayer orthogonal projection + CAST conditional gating + LoReFT + additive steering.
++void project_steer_multi_rows(float* y, const float* x_ref, const SteerSublayerDev* cfg_dev, int rows, int width,
++                              uint32_t phase, void* stream);
++/// Sparse surgical scaling/muting of SwiGLU BF16 hidden activations [rows][n_ff] before down_proj (decode).
++void scale_neurons_bf16(void* act_h, const float* x_ref, int width, int64_t n_ff, const NeuronEditsDev* cfg_dev, int rows,
++                        void* stream);
++/// Sparse surgical zeroing (gain == 0) of quantized NVFP4 SwiGLU hidden nibbles [rows][n_ff/2] before down_proj (prefill).
++void mute_neurons_nvfp4(void* a4d, int64_t n_ff, const NeuronEditsDev* cfg_dev, int rows, void* stream);
++/// Per-head attention output scaling on BF16 [rows][n_head][hd] before o_proj (decode).
++void scale_heads_bf16(void* act, int n_head, int hd, const HeadGainsDev* cfg_dev, int rows, void* stream);
++/// Per-head attention output scaling on FP32 [rows][n_head][hd] before NVFP4 quantization & o_proj (prefill).
++void scale_heads_f32(float* att, int n_head, int hd, const HeadGainsDev* cfg_dev, int rows, void* stream);
++/// Causal interchange patching helper: x[row] = (1 - alpha) * x[row] + alpha * patch_vec, then optionally re-norms into next_act / next_xn.
++void patch_residual_row(float* x, const float* patch_vec, float alpha, const float* next_w, float eps, void* next_act_bf16,
++                        float* next_xn_f32, int row, int width, void* stream);
++
+ }  // namespace basalt::models::museglimmer
+diff --git a/src/models/museglimmer/kernels/glue.cu b/src/models/museglimmer/kernels/glue.cu
+index 7736701e4..39f5355f0 100644
+--- a/src/models/museglimmer/kernels/glue.cu
++++ b/src/models/museglimmer/kernels/glue.cu
+@@ -279,6 +279,243 @@ __global__ void __launch_bounds__(kThreads) project_steer_kernel(float* __restri
+     }
+ }
+ 
++__device__ __forceinline__ float compute_cast_gate(const float* __restrict__ xr, const float* __restrict__ cv,
++                                                    float tau, float beta, int width) {
++    if (beta <= 0.f || cv == nullptr || xr == nullptr) return 1.f;
++    const int tid = threadIdx.x, n = (width - tid + kThreads - 1) / kThreads;
++    float d_xc = 0.f, d_xx = 0.f;
++#pragma unroll
++    for (int j = 0; j < kHeld; ++j) {
++        if (j < n) {
++            const int idx = tid + j * kThreads;
++            const float xval = xr[idx];
++            d_xc = __fmaf_rn(xval, cv[idx], d_xc);
++            d_xx = __fmaf_rn(xval, xval, d_xx);
++        }
++    }
++    const float dot_xc = block_sum(d_xc);
++    const float dot_xx = block_sum(d_xx);
++    const float cos_v = dot_xc * rsqrtf(dot_xx + 1e-12f);
++    const float z = fminf(fmaxf(-beta * (cos_v - tau), -20.f), 20.f);
++    return 1.f / (1.f + expf(z));
++}
++
++__global__ void __launch_bounds__(kThreads) project_steer_multi_kernel(float* __restrict__ y,
++                                                                         const float* __restrict__ x_ref,
++                                                                         const SteerSublayerDev* __restrict__ cfg,
++                                                                         int width, uint32_t phase) {
++    bk::pdl_wait();
++    bk::pdl_launch_dependents();
++    const uint32_t pmask = cfg->phase_mask;
++    if (pmask != 0u && (pmask & phase) == 0u) return;
++    const int n_proj = cfg->n_proj;
++    const float add_s_base = cfg->add_scale;
++    const float* add_vec = cfg->add_vec;
++    const bool do_add = (add_vec != nullptr && add_s_base != 0.f);
++    const int lrank = cfg->loreft_rank;
++    const float lscale_base = cfg->loreft_scale;
++    const bool do_loreft = (lrank > 0 && lscale_base != 0.f && cfg->loreft_R != nullptr && cfg->loreft_W != nullptr);
++    if (n_proj <= 0 && !do_add && !do_loreft) return;
++
++    const int tid = threadIdx.x, n = (width - tid + kThreads - 1) / kThreads;
++    const int r = blockIdx.x;
++    const uint32_t cmask = cfg->cond_slot_mask;
++    const float gate = (cmask != 0u) ? compute_cast_gate(x_ref ? (x_ref + (size_t) r * width) : nullptr, cfg->cond_vec,
++                                                         cfg->cond_tau, cfg->cond_beta, width)
++                                     : 1.f;
++    float* yr = y + (size_t) r * width;
++    float yv[kHeld];
++#pragma unroll
++    for (int j = 0; j < kHeld; ++j)
++        yv[j] = (j < n) ? yr[tid + j * kThreads] : 0.f;
++
++    const float* bank = cfg->proj_bank;
++    if (bank != nullptr) {
++        for (int k = 0; k < n_proj && k < kMaxSteerProj; ++k) {
++            const float g_k = (cmask & (1u << k)) ? gate : 1.f;
++            const float ps = cfg->proj_scales[k] * g_k;
++            if (ps == 0.f) continue;
++            const float* vk = bank + (size_t) k * width;
++            float dot = 0.f;
++            float vp[kHeld];
++#pragma unroll
++            for (int j = 0; j < kHeld; ++j) {
++                if (j < n) {
++                    vp[j] = vk[tid + j * kThreads];
++                    dot = __fmaf_rn(yv[j], vp[j], dot);
++                } else {
++                    vp[j] = 0.f;
++                }
++            }
++            const float sc = ps * block_sum(dot);
++#pragma unroll
++            for (int j = 0; j < kHeld; ++j)
++                if (j < n) yv[j] = __fmaf_rn(-sc, vp[j], yv[j]);
++        }
++    }
++
++    if (do_loreft) {
++        const float lsc = lscale_base * ((cmask & (1u << 9)) ? gate : 1.f);
++        if (lsc != 0.f) {
++            const int rr = lrank < kMaxLoreftRank ? lrank : kMaxLoreftRank;
++            float coeff[kMaxLoreftRank];
++            for (int k = 0; k < rr; ++k) {
++                const float* Rk = cfg->loreft_R + (size_t) k * width;
++                const float* Wk = cfg->loreft_W + (size_t) k * width;
++                float d = 0.f;
++#pragma unroll
++                for (int j = 0; j < kHeld; ++j) {
++                    if (j < n) {
++                        const int idx = tid + j * kThreads;
++                        d = __fmaf_rn(Wk[idx] - Rk[idx], yv[j], d);
++                    }
++                }
++                coeff[k] = lsc * (block_sum(d) + cfg->loreft_b[k]);
++            }
++            for (int k = 0; k < rr; ++k) {
++                const float ck = coeff[k];
++                if (ck == 0.f) continue;
++                const float* Rk = cfg->loreft_R + (size_t) k * width;
++#pragma unroll
++                for (int j = 0; j < kHeld; ++j)
++                    if (j < n) yv[j] = __fmaf_rn(ck, Rk[tid + j * kThreads], yv[j]);
++            }
++        }
++    }
++
++    const float add_s = do_add ? (add_s_base * ((cmask & (1u << 8)) ? gate : 1.f)) : 0.f;
++#pragma unroll
++    for (int j = 0; j < kHeld; ++j) {
++        if (j < n) {
++            const int idx = tid + j * kThreads;
++            float v = yv[j];
++            if (add_s != 0.f) v = __fmaf_rn(add_s, add_vec[idx], v);
++            yr[idx] = v;
++        }
++    }
++}
++
++__global__ void __launch_bounds__(kThreads) scale_neurons_bf16_kernel(uint16_t* __restrict__ act_h,
++                                                                      const float* __restrict__ x_ref, int width,
++                                                                      int64_t n_ff, const NeuronEditsDev* __restrict__ cfg) {
++    bk::pdl_wait();
++    bk::pdl_launch_dependents();
++    const int cnt = cfg->count;
++    if (cnt <= 0) return;
++    const int r = blockIdx.x;
++    const uint32_t pmask = cfg->phase_mask;
++    const bool phase_ok = (pmask == 0u || (pmask & kPhaseDecode) != 0u);
++    float gate = phase_ok ? 1.f : 0.f;
++    if (phase_ok && cfg->cond_beta > 0.f && cfg->cond_vec != nullptr && x_ref != nullptr) {
++        gate = compute_cast_gate(x_ref + (size_t) r * width, cfg->cond_vec, cfg->cond_tau, cfg->cond_beta, width);
++    }
++    const int i = threadIdx.x;
++    if (i >= cnt || i >= kMaxNeuronEdits) return;
++    const uint32_t col = cfg->idx[i];
++    if ((int64_t) col >= n_ff) return;
++    const float g_base = cfg->gain[i];
++    const float g = (g_base == 1.f || gate == 0.f) ? 1.f : (1.f + gate * (g_base - 1.f));
++    uint16_t* cell = act_h + (size_t) r * (size_t) n_ff + col;
++    const float raw = __bfloat162float(__ushort_as_bfloat16(*cell));
++    const float eff = (g == 0.f) ? 0.f : (g == 1.f ? raw : raw * g);
++    if (g == 0.f) {
++        *cell = 0u;
++    } else if (g != 1.f) {
++        *cell = __bfloat16_as_ushort(__float2bfloat16(eff));
++    }
++    if (r == (int) gridDim.x - 1) {
++        if (cfg->trace_raw) cfg->trace_raw[i] = raw;
++        if (cfg->trace_eff) cfg->trace_eff[i] = eff;
++    }
++}
++
++__global__ void __launch_bounds__(32) mute_neurons_nvfp4_kernel(uint8_t* __restrict__ a4d, int64_t n_ff,
++                                                                const NeuronEditsDev* __restrict__ cfg) {
++    bk::pdl_wait();
++    bk::pdl_launch_dependents();
++    if (threadIdx.x != 0) return;
++    const uint32_t pmask = cfg->phase_mask;
++    if (pmask != 0u && (pmask & kPhasePrefill) == 0u) return;
++    if (cfg->cond_beta > 0.f && cfg->cond_vec != nullptr) return;  // conditional gating runs in decode / exact FP32
++    const int cnt = cfg->count;
++    if (cnt <= 0) return;
++    uint8_t* row = a4d + (size_t) blockIdx.x * (size_t) (n_ff / 2);
++    for (int i = 0; i < cnt && i < kMaxNeuronEdits; ++i) {
++        if (cfg->gain[i] != 0.f) continue;
++        const uint32_t col = cfg->idx[i];
++        if ((int64_t) col >= n_ff) continue;
++        const size_t b = col >> 1;
++        row[b] = (col & 1u) ? (uint8_t) (row[b] & 0x0Fu) : (uint8_t) (row[b] & 0xF0u);
++    }
++}
++
++__global__ void __launch_bounds__(128) scale_heads_bf16_kernel(uint16_t* __restrict__ act, int n_head, int hd,
++                                                               const HeadGainsDev* __restrict__ cfg) {
++    bk::pdl_wait();
++    bk::pdl_launch_dependents();
++    if (!cfg->enabled) return;
++    const int h = blockIdx.y;
++    if (h >= kMaxSteerHeads) return;
++    const float g = cfg->gain[h];
++    if (g == 1.f) return;
++    uint16_t* base = act + ((size_t) blockIdx.x * n_head + h) * hd;
++    for (int i = threadIdx.x; i < hd; i += 128) {
++        if (g == 0.f) {
++            base[i] = 0u;
++        } else {
++            const float v = __bfloat162float(__ushort_as_bfloat16(base[i])) * g;
++            base[i] = __bfloat16_as_ushort(__float2bfloat16(v));
++        }
++    }
++}
++
++__global__ void __launch_bounds__(128) scale_heads_f32_kernel(float* __restrict__ att, int n_head, int hd,
++                                                              const HeadGainsDev* __restrict__ cfg) {
++    bk::pdl_wait();
++    bk::pdl_launch_dependents();
++    if (!cfg->enabled) return;
++    const int h = blockIdx.y;
++    if (h >= kMaxSteerHeads) return;
++    const float g = cfg->gain[h];
++    if (g == 1.f) return;
++    float* base = att + ((size_t) blockIdx.x * n_head + h) * hd;
++    for (int i = threadIdx.x; i < hd; i += 128) base[i] = (g == 0.f) ? 0.f : (base[i] * g);
++}
++
++__global__ void __launch_bounds__(kThreads) patch_residual_row_kernel(float* __restrict__ x,
++                                                                      const float* __restrict__ patch_vec, float alpha,
++                                                                      const float* __restrict__ next_w, float eps,
++                                                                      uint16_t* __restrict__ next_act,
++                                                                      float* __restrict__ next_xn, int row, int width) {
++    const int tid = threadIdx.x, n = (width - tid + kThreads - 1) / kThreads;
++    float* xr = x + (size_t) row * width;
++    float xv[kHeld];
++    float ss = 0.f;
++#pragma unroll
++    for (int j = 0; j < kHeld; ++j) {
++        if (j < n) {
++            const int idx = tid + j * kThreads;
++            const float v = __fmaf_rn(alpha, patch_vec[idx] - xr[idx], xr[idx]);
++            xv[j] = v;
++            xr[idx] = v;
++            ss = __fmaf_rn(v, v, ss);
++        } else {
++            xv[j] = 0.f;
++        }
++    }
++    if (!next_w) return;
++    const float inv = 1.f / sqrtf(block_sum(ss) / (float) width + eps);
++#pragma unroll
++    for (int j = 0; j < kHeld; ++j) {
++        if (j < n) {
++            const int idx = tid + j * kThreads;
++            const float v = xv[j] * inv * next_w[idx];
++            if (next_act) next_act[(size_t) row * width + idx] = bk::bf16_from_f32(v);
++            if (next_xn) next_xn[(size_t) row * width + idx] = v;
++        }
++    }
++}
++
+ }  // namespace
+ 
+ void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
+@@ -331,4 +568,52 @@ void project_steer_rows(float* y, const float* v_proj, float proj_s, const float
+     check("project_steer_rows");
+ }
+ 
++void project_steer_multi_rows(float* y, const float* x_ref, const SteerSublayerDev* cfg_dev, int rows, int width,
++                              uint32_t phase, void* stream) {
++    if (rows <= 0 || !cfg_dev) return;
++    if (width > kHeld * kThreads) throw std::invalid_argument("museglimmer project_steer_multi_rows: a row wider than 8192");
++    bk::launch_pdl(project_steer_multi_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, y, x_ref,
++                   cfg_dev, width, phase);
++    check("project_steer_multi_rows");
++}
++
++void scale_neurons_bf16(void* act_h, const float* x_ref, int width, int64_t n_ff, const NeuronEditsDev* cfg_dev, int rows,
++                        void* stream) {
++    if (rows <= 0 || !cfg_dev) return;
++    if (width > kHeld * kThreads) throw std::invalid_argument("museglimmer scale_neurons_bf16: a row wider than 8192");
++    bk::launch_pdl(scale_neurons_bf16_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream,
++                   static_cast<uint16_t*>(act_h), x_ref, width, n_ff, cfg_dev);
++    check("scale_neurons_bf16");
++}
++
++void mute_neurons_nvfp4(void* a4d, int64_t n_ff, const NeuronEditsDev* cfg_dev, int rows, void* stream) {
++    if (rows <= 0 || !cfg_dev) return;
++    bk::launch_pdl(mute_neurons_nvfp4_kernel, dim3((unsigned) rows), dim3(32), 0, (cudaStream_t) stream,
++                   static_cast<uint8_t*>(a4d), n_ff, cfg_dev);
++    check("mute_neurons_nvfp4");
++}
++
++void scale_heads_bf16(void* act, int n_head, int hd, const HeadGainsDev* cfg_dev, int rows, void* stream) {
++    if (rows <= 0 || n_head <= 0 || !cfg_dev) return;
++    bk::launch_pdl(scale_heads_bf16_kernel, dim3((unsigned) rows, (unsigned) n_head), dim3(128), 0, (cudaStream_t) stream,
++                   static_cast<uint16_t*>(act), n_head, hd, cfg_dev);
++    check("scale_heads_bf16");
++}
++
++void scale_heads_f32(float* att, int n_head, int hd, const HeadGainsDev* cfg_dev, int rows, void* stream) {
++    if (rows <= 0 || n_head <= 0 || !cfg_dev) return;
++    bk::launch_pdl(scale_heads_f32_kernel, dim3((unsigned) rows, (unsigned) n_head), dim3(128), 0, (cudaStream_t) stream,
++                   att, n_head, hd, cfg_dev);
++    check("scale_heads_f32");
++}
++
++void patch_residual_row(float* x, const float* patch_vec, float alpha, const float* next_w, float eps, void* next_act_bf16,
++                        float* next_xn_f32, int row, int width, void* stream) {
++    if (!x || !patch_vec || row < 0) return;
++    if (width > kHeld * kThreads) throw std::invalid_argument("museglimmer patch_residual_row: a row wider than 8192");
++    patch_residual_row_kernel<<<1, kThreads, 0, (cudaStream_t) stream>>>(
++        x, patch_vec, alpha, next_w, eps, static_cast<uint16_t*>(next_act_bf16), next_xn_f32, row, width);
++    check("patch_residual_row");
++}
++
+ }  // namespace basalt::models::museglimmer
+diff --git a/src/models/museglimmer/model.hpp b/src/models/museglimmer/model.hpp
+index c7b948e2a..aa766be14 100644
+--- a/src/models/museglimmer/model.hpp
++++ b/src/models/museglimmer/model.hpp
+@@ -16,6 +16,7 @@
+ 
+ #include <cstdint>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ 
+@@ -47,10 +48,26 @@ struct LayerWeights {
+     const float *in_gate_up = nullptr, *in_down = nullptr;
+     /// Single-card host-RAM spill index (0 .. n_spill - 1), or -1 when this layer's five NVFP4 matrices reside on the card.
+     int spill_idx = -1;
+-    /// Optional FP32 sublayer steering / rank-1 orthogonal projection vectors (device [n_embd], applied before post-norm).
+-    const float *steer_attn_proj = nullptr, *steer_mlp_proj = nullptr;
+-    const float *steer_attn_add = nullptr, *steer_mlp_add = nullptr;
+-    float steer_attn_s = 0.f, steer_mlp_s = 0.f, steer_attn_a = 0.f, steer_mlp_a = 0.f;
++    /// Optional device-resident MGST v1/v2/v3 steering, head-gain & surgical neuron edit configs (fixed pointers for hot-reload).
++    SteerSublayerDev* steer_attn_dev = nullptr;
++    SteerSublayerDev* steer_mlp_dev = nullptr;
++    NeuronEditsDev* neuron_edits_dev = nullptr;
++    HeadGainsDev* head_gains_dev = nullptr;
++    float *steer_attn_proj_bank = nullptr, *steer_mlp_proj_bank = nullptr;
++    float *steer_attn_add_buf = nullptr, *steer_mlp_add_buf = nullptr;
++    float *steer_attn_cond_buf = nullptr, *steer_mlp_cond_buf = nullptr, *steer_neuron_cond_buf = nullptr;
++    float *steer_attn_loreft_R = nullptr, *steer_attn_loreft_W = nullptr;
++    float *steer_mlp_loreft_R = nullptr, *steer_mlp_loreft_W = nullptr;
++};
++
++/// Optional residual-stream probe & causal interchange patching sink (offline harvesters; null in normal serving).
++struct ProbeSink {
++    float* resid_dev = nullptr;           ///< [n_layers][n_embd] device FP32 destination for last-token residual states
++    int width = 0;
++    int n_layers = 0;
++    int patch_layer = -1;                 ///< >= 0 enables causal interchange patching at post-FFN residual of this layer
++    const float* patch_vec_dev = nullptr; ///< [width] device FP32 clean activation to interpolate into last row
++    float patch_alpha = 1.0f;             ///< 1.0 = full replacement; (0,1) = path interpolation
+ };
+ 
+ /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
+@@ -107,6 +124,14 @@ public:
+     uint64_t position_bytes(int card = -1) const;
+     /// Single-card pinned host-RAM offload: mapped token_embd and interleaved double-buffered PCIe layer streaming.
+     bool embd_on_host() const { return embd_host_ != nullptr; }
++    bool has_steer() const { return steer_enabled_; }
++    bool has_telemetry() const { return !telem_path_.empty(); }
++    void reload_steer_if_changed() const;
++    void publish_telemetry(cudaStream_t st, int32_t last_token) const;
++    void set_probe_sink(const ProbeSink* sink) { probe_sink_ = sink; }
++    const ProbeSink* probe_sink() const { return probe_sink_; }
++    bool enable_head_probe(std::string& err);
++    bool set_head_gains_override(int layer, const HeadGainsDev& cfg, std::string& err);
+     bool has_spill() const { return !spill_hosts_.empty(); }
+     int spill_layers() const { return (int) spill_hosts_.size(); }
+     void spill_begin(cudaStream_t st) const;
+@@ -123,6 +148,7 @@ private:
+     bool mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst,
+                       Mat& m, std::string& err);
+     bool load_steer_file(const std::string& path, std::string& err);
++    bool upload_steer_file(const std::string& path, std::string& err) const;
+     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
+     // drafter_load.cpp
+     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
+@@ -177,6 +203,21 @@ private:
+     std::vector<uint8_t*> spill_hosts_;
+     uint64_t spill_stage_bytes_ = 0;
+     uint64_t host_weight_bytes_ = 0;
++    bool steer_enabled_ = false;
++    int steer_proj_cap_ = 0;
++    std::string steer_path_;
++    mutable std::mutex steer_mu_;
++    mutable int64_t steer_mtime_ns_ = 0;
++    mutable int64_t steer_last_check_ms_ = 0;
++    std::string telem_path_;
++    float* telem_raw_dev_ = nullptr;
++    float* telem_eff_dev_ = nullptr;
++    float* telem_raw_host_ = nullptr;
++    float* telem_eff_host_ = nullptr;
++    mutable std::vector<NeuronEditsDev> steer_neurons_host_;
++    mutable uint64_t telem_seq_ = 0;
++    mutable int64_t telem_last_ms_ = 0;
++    const ProbeSink* probe_sink_ = nullptr;
+ };
+ 
+ /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
+diff --git a/src/models/museglimmer/museglimmer.cmake b/src/models/museglimmer/museglimmer.cmake
+index 038d8a7e5..9186fbaf3 100644
+--- a/src/models/museglimmer/museglimmer.cmake
++++ b/src/models/museglimmer/museglimmer.cmake
+@@ -55,4 +55,8 @@ if(BUILD_TESTING)
+   target_link_libraries(museglimmer_glue_parity PRIVATE museglimmer_kernels window_gemm ${_gpu_runtime_target})
+   basalt_gpu_test(NAME museglimmer_glue_parity COMMAND museglimmer_glue_parity)
+   set_tests_properties(museglimmer_glue_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
++  # standalone native Blackwell FP32 residual-stream activation harvester
++  add_executable(museglimmer_probe tests/models/museglimmer/probe_cli.cpp)
++  target_include_directories(museglimmer_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
++  target_link_libraries(museglimmer_probe PRIVATE model_museglimmer ${_gpu_runtime_target})
+ endif()
+diff --git a/src/models/museglimmer/prompt.cpp b/src/models/museglimmer/prompt.cpp
+index 85af5fa39..3dbf5f473 100644
+--- a/src/models/museglimmer/prompt.cpp
++++ b/src/models/museglimmer/prompt.cpp
+@@ -198,6 +198,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t*
+     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
+     const auto attn_input = [&](int l) { fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st); };
+     if (l0 == 0) attn_input(0);
++    if (m.has_steer() && l0 == 0) m.reload_steer_if_changed();
+     const bool spilling = m.has_spill() && l0 == 0 && l1 == g.n_layers;
+     if (spilling) m.spill_begin(st);
+     constexpr int kSlice = 4;
+@@ -223,21 +224,31 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t*
+         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.kv_type(), a.kv = caches[(size_t) l];
+         a.out = att_;
+         attn_prompt(a, rows, st);
++        if (m.has_steer()) scale_heads_f32(att_, g.n_head, g.hd, w.head_gains_dev, rows, st);
+         fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
+         fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
+-        if ((w.steer_attn_proj && w.steer_attn_s != 0.f) || (w.steer_attn_add && w.steer_attn_a != 0.f))
+-            project_steer_rows(tmp_, w.steer_attn_proj, w.steer_attn_s, w.steer_attn_add, w.steer_attn_a, rows, E, st);
++        if (m.has_steer()) project_steer_multi_rows(tmp_, x_, w.steer_attn_dev, rows, E, kPhasePrefill, st);
+         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+         // the MLP W4A4 as the release's recipe runs it: its input and the SwiGLU rounded to NVFP4 with the release's
+         // static activation scales, gate and up in one product, their SwiGLU in fp32 rounded once
+         fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+         fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
++        if (m.has_steer()) mute_neurons_nvfp4(a4d_, F, w.neuron_edits_dev, rows, st);
+         fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+-        if ((w.steer_mlp_proj && w.steer_mlp_s != 0.f) || (w.steer_mlp_add && w.steer_mlp_a != 0.f))
+-            project_steer_rows(mlp_, w.steer_mlp_proj, w.steer_mlp_s, w.steer_mlp_add, w.steer_mlp_a, rows, E, st);
++        if (m.has_steer()) project_steer_multi_rows(mlp_, x_, w.steer_mlp_dev, rows, E, kPhasePrefill, st);
+         FfnEnd fe;
+         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+         ffn_end(fe, rows, E, st);
++        if (const ProbeSink* ps = m.probe_sink(); ps && l < ps->n_layers && ps->width == E) {
++            if (ps->patch_layer == l && ps->patch_vec_dev && rows > 0) {
++                patch_residual_row(x_, ps->patch_vec_dev, ps->patch_alpha, nullptr, g.rms_eps, nullptr, nullptr, rows - 1, E,
++                                   st);
++            }
++            if (ps->resid_dev && rows > 0) {
++                cudaMemcpyAsync(ps->resid_dev + (size_t) l * E, x_ + (size_t) (rows - 1) * E, (size_t) E * 4,
++                                cudaMemcpyDeviceToDevice, st);
++            }
++        }
+         if (spilling && w.spill_idx >= 0) m.spill_release(w.spill_idx, st);
+         if (l + 1 < g.n_layers) attn_input(l + 1);
+         for (int j = 0; j < kTaps; ++j)
+diff --git a/src/models/museglimmer/session_forward.cpp b/src/models/museglimmer/session_forward.cpp
+index 8664ed451..437eb6303 100644
+--- a/src/models/museglimmer/session_forward.cpp
++++ b/src/models/museglimmer/session_forward.cpp
+@@ -37,24 +37,37 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
+ 
+ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
+                       bool tree) {
++    if (m_.has_steer()) m_.reload_steer_if_changed();
+     const int64_t keys = stage(tokens, rows, pos0, positions);
+     if (tree)
+         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
+     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
+-    auto it = graphs_.find(key);
+-    if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
+-    if (direct_.insert(key).second) {   // a shape's first window runs direct
++    if (m_.probe_sink() != nullptr) {
+         body(rows, head, keys, logits_, tree);
+         return check(err);
+     }
++    auto it = graphs_.find(key);
++    if (it != graphs_.end()) {
++        const bool ok = it->second.launch(stream_, err) && check(err);
++        if (ok && m_.has_telemetry() && rows > 0) m_.publish_telemetry(stream_, tokens[rows - 1]);
++        return ok;
++    }
++    if (direct_.insert(key).second) {   // a shape's first window runs direct
++        body(rows, head, keys, logits_, tree);
++        const bool ok = check(err);
++        if (ok && m_.has_telemetry() && rows > 0) m_.publish_telemetry(stream_, tokens[rows - 1]);
++        return ok;
++    }
+     core::CapturedGraph gr;
+     if (!gr.begin(stream_, err)) return false;
+     body(rows, head, keys, logits_, tree);
+     if (!gr.end(stream_, err)) return false;
+     if (!gr.launch(stream_, err)) return false;
+     graphs_.emplace(key, std::move(gr));
+-    return check(err);
++    const bool ok = check(err);
++    if (ok && m_.has_telemetry() && rows > 0) m_.publish_telemetry(stream_, tokens[rows - 1]);
++    return ok;
+ }
+ 
+ bool Session::check(std::string& err) {
+@@ -165,9 +178,9 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
+         a.act = x.act;
+         a.tree = p.tree;
+         attn_rows(a, qd, rows, st);
++        if (m_.has_steer()) scale_heads_bf16(x.act, g_.n_head, g_.hd, w.head_gains_dev, rows, st);
+         product(x, w.o, x.tmp, E, rows, x.act, st);
+-        if ((w.steer_attn_proj && w.steer_attn_s != 0.f) || (w.steer_attn_add && w.steer_attn_a != 0.f))
+-            project_steer_rows(x.tmp, w.steer_attn_proj, w.steer_attn_s, w.steer_attn_add, w.steer_attn_a, rows, E, st);
++        if (m_.has_steer()) project_steer_multi_rows(x.tmp, x.x, w.steer_attn_dev, rows, E, kPhaseDecode, st);
+         // the post-attention norm and residual, then the MLP's input
+         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
+         // the MLP: gate and up in one call, their SwiGLU out as the down product's bf16 rows
+@@ -182,9 +195,9 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
+             c.act_out = x.act_h;
+             wg::gemm(c, x.act, rows, x.ws, st);
+         }
++        if (m_.has_steer()) scale_neurons_bf16(x.act_h, x.x, E, g_.n_ff, w.neuron_edits_dev, rows, st);
+         product(x, w.down, x.mlp, E, rows, x.act_h, st);
+-        if ((w.steer_mlp_proj && w.steer_mlp_s != 0.f) || (w.steer_mlp_add && w.steer_mlp_a != 0.f))
+-            project_steer_rows(x.mlp, w.steer_mlp_proj, w.steer_mlp_s, w.steer_mlp_add, w.steer_mlp_a, rows, E, st);
++        if (m_.has_steer()) project_steer_multi_rows(x.mlp, x.x, w.steer_mlp_dev, rows, E, kPhaseDecode, st);
+         FfnEnd fe;
+         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
+         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
+@@ -193,6 +206,16 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
+             fe.next_w = m_.output_norm(), fe.xn = x.xn;
+         }
+         ffn_end(fe, rows, E, st);
++        if (const ProbeSink* ps = m_.probe_sink(); ps && l < ps->n_layers && ps->width == E) {
++            if (ps->patch_layer == l && ps->patch_vec_dev && rows > 0) {
++                patch_residual_row(x.x, ps->patch_vec_dev, ps->patch_alpha, fe.next_w, g_.rms_eps, fe.act, fe.xn, rows - 1,
++                                   E, st);
++            }
++            if (ps->resid_dev && rows > 0) {
++                cudaMemcpyAsync(ps->resid_dev + (size_t) l * E, x.x + (size_t) (rows - 1) * E, (size_t) E * 4,
++                                cudaMemcpyDeviceToDevice, st);
++            }
++        }
+         if (spilling && w.spill_idx >= 0) m_.spill_release(w.spill_idx, st);
+         for (int j = 0; j < kTaps; ++j) {
+             if (kTapLayers[j] != l) continue;
+diff --git a/src/models/museglimmer/steer.cpp b/src/models/museglimmer/steer.cpp
+index e3fb55704..00f532a98 100644
+--- a/src/models/museglimmer/steer.cpp
++++ b/src/models/museglimmer/steer.cpp
+@@ -1,20 +1,179 @@
+-// src/models/museglimmer/steer.cpp - loads optional MGST v1 FP32 residual-stream projection and additive steering
+-// vectors for Muse Glimmer sublayers (applied in FP32 before post_attn / post_ffw norms; zero impact when unset).
++// src/models/museglimmer/steer.cpp - loads and hot-reloads MGST v1/v2 FP32 multi-rank sublayer projection,
++// additive steering, and sparse surgical SwiGLU neuron gain/ablation edits into fixed device buffers
++// (zero CUDA Graph recapture and zero model reload on hot-swap).
+ #include "models/museglimmer/model.hpp"
+ 
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/log.hpp"
+ 
++#include <chrono>
+ #include <cmath>
+ #include <cstdlib>
+ #include <cstring>
++#include <filesystem>
+ #include <fstream>
+ #include <string>
+ #include <vector>
+ 
+ namespace basalt::models::museglimmer {
+ 
++namespace {
++
++constexpr uint32_t kFlagAttnProj = 1u << 0;
++constexpr uint32_t kFlagMlpProj  = 1u << 1;
++constexpr uint32_t kFlagAttnAdd  = 1u << 2;
++constexpr uint32_t kFlagMlpAdd   = 1u << 3;
++constexpr uint32_t kFlagNeurons  = 1u << 4;
++constexpr uint32_t kFlagHeadGains = 1u << 5;
++constexpr uint32_t kFlagAttnCond  = 1u << 6;
++constexpr uint32_t kFlagMlpCond   = 1u << 7;
++constexpr uint32_t kFlagNeuronCond = 1u << 8;
++constexpr uint32_t kFlagAttnLoreft = 1u << 9;
++constexpr uint32_t kFlagMlpLoreft  = 1u << 10;
++constexpr int kDefaultProjCap = 4;
++
++bool unit_normalize(std::vector<float>& vec) {
++    double ss = 0.0;
++    for (float v : vec) ss += (double) v * (double) v;
++    const double n = std::sqrt(ss);
++    if (n < 1e-6) return false;
++    for (float& v : vec) v = (float) ((double) v / n);
++    return true;
++}
++
++int64_t file_mtime_ns(const std::string& path, bool& ok) {
++    std::error_code ec;
++    const auto tp = std::filesystem::last_write_time(path, ec);
++    if (ec) {
++        ok = false;
++        return 0;
++    }
++    ok = true;
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
++}
++
++int64_t steady_now_ms() {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++int64_t wall_now_us() {
++    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
++}
++
++struct TelemetryHeader {
++    char magic[4];        // "MGTL"
++    uint32_t version;     // 1
++    uint64_t seq;
++    int64_t ts_us;
++    uint32_t n_layers;
++    uint32_t max_edits;
++    int32_t last_token;
++    uint32_t reserved;
++    int64_t steer_mtime_ns;
++    uint64_t pad[2];
++};
++
++struct TelemetryLayer {
++    uint32_t count;
++    uint32_t pad;
++    uint32_t idx[kMaxNeuronEdits];
++    float gain[kMaxNeuronEdits];
++    float raw[kMaxNeuronEdits];
++    float eff[kMaxNeuronEdits];
++};
++
++}  // namespace
++
+ bool MuseGlimmerModel::load_steer_file(const std::string& path, std::string& err) {
++    // Allocate fixed per-layer device buffers once so CUDA Graphs capture stable addresses and hot-reload needs zero allocs.
++    const int nl = pack_.geo.n_layers;
++    const int width = pack_.geo.n_embd;
++    steer_proj_cap_ = kDefaultProjCap;
++    // Peek header to see if v2 needs > kDefaultProjCap slots (up to kMaxSteerProj).
++    {
++        std::ifstream peek(path, std::ios::binary);
++        if (!peek) {
++            err = "cannot open steer file " + path;
++            return false;
++        }
++        char magic[4] = {};
++        uint32_t ver = 0, p_nl = 0, p_w = 0, p_flags = 0;
++        peek.read(magic, 4);
++        peek.read(reinterpret_cast<char*>(&ver), 4);
++        peek.read(reinterpret_cast<char*>(&p_nl), 4);
++        peek.read(reinterpret_cast<char*>(&p_w), 4);
++        peek.read(reinterpret_cast<char*>(&p_flags), 4);
++        if (!peek || std::memcmp(magic, "MGST", 4) != 0 || (ver < 1 || ver > 3)) {
++            err = "invalid MGST steer header in " + path;
++            return false;
++        }
++        const char* lp_env = std::getenv("BASALT_MUSEGLIMMER_LOREFT");
++        const bool want_loreft_env = (lp_env && lp_env[0] == '1');
++        // Keep default proj capacity at 4 (saves 11 MiB VRAM at 131K ctx); allocate LoReFT banks when used or env-requested.
++        const bool alloc_cond = (ver >= 2);
++        const bool alloc_attn_lr = want_loreft_env || (ver >= 3 && (p_flags & kFlagAttnLoreft) != 0);
++        const bool alloc_mlp_lr = want_loreft_env || (ver >= 3 && (p_flags & kFlagMlpLoreft) != 0);
++        for (int l = 0; l < nl; ++l) {
++            LayerWeights& w = layers_[(size_t) l];
++            load_dev_ = device_of(card_of(l));
++            w.steer_attn_dev = (SteerSublayerDev*) device_buf(sizeof(SteerSublayerDev));
++            w.steer_mlp_dev = (SteerSublayerDev*) device_buf(sizeof(SteerSublayerDev));
++            w.neuron_edits_dev = (NeuronEditsDev*) device_buf(sizeof(NeuronEditsDev));
++            w.head_gains_dev = (HeadGainsDev*) device_buf(sizeof(HeadGainsDev));
++            w.steer_attn_proj_bank = (float*) device_buf((uint64_t) steer_proj_cap_ * (uint64_t) width * 4);
++            w.steer_mlp_proj_bank = (float*) device_buf((uint64_t) steer_proj_cap_ * (uint64_t) width * 4);
++            w.steer_attn_add_buf = (float*) device_buf((uint64_t) width * 4);
++            w.steer_mlp_add_buf = (float*) device_buf((uint64_t) width * 4);
++            if (alloc_cond) {
++                w.steer_attn_cond_buf = (float*) device_buf((uint64_t) width * 4);
++                w.steer_mlp_cond_buf = (float*) device_buf((uint64_t) width * 4);
++                w.steer_neuron_cond_buf = (float*) device_buf((uint64_t) width * 4);
++            }
++            if (alloc_attn_lr) {
++                w.steer_attn_loreft_R = (float*) device_buf((uint64_t) kMaxLoreftRank * (uint64_t) width * 4);
++                w.steer_attn_loreft_W = (float*) device_buf((uint64_t) kMaxLoreftRank * (uint64_t) width * 4);
++            }
++            if (alloc_mlp_lr) {
++                w.steer_mlp_loreft_R = (float*) device_buf((uint64_t) kMaxLoreftRank * (uint64_t) width * 4);
++                w.steer_mlp_loreft_W = (float*) device_buf((uint64_t) kMaxLoreftRank * (uint64_t) width * 4);
++            }
++            if (!w.steer_attn_dev || !w.steer_mlp_dev || !w.neuron_edits_dev || !w.head_gains_dev ||
++                !w.steer_attn_proj_bank || !w.steer_mlp_proj_bank || !w.steer_attn_add_buf || !w.steer_mlp_add_buf ||
++                (alloc_cond && (!w.steer_attn_cond_buf || !w.steer_mlp_cond_buf || !w.steer_neuron_cond_buf)) ||
++                (alloc_attn_lr && (!w.steer_attn_loreft_R || !w.steer_attn_loreft_W)) ||
++                (alloc_mlp_lr && (!w.steer_mlp_loreft_R || !w.steer_mlp_loreft_W))) {
++                err = "out of device memory allocating MGST hot-reload buffers";
++                return false;
++            }
++        }
++    }
++    load_dev_ = device_;
++    steer_neurons_host_.assign((size_t) nl, NeuronEditsDev{});
++    if (const char* tp = std::getenv("BASALT_MUSEGLIMMER_TELEMETRY"); tp && *tp) {
++        const size_t n_floats = (size_t) nl * (size_t) kMaxNeuronEdits;
++        telem_raw_dev_ = (float*) device_buf(n_floats * 4);
++        telem_eff_dev_ = (float*) device_buf(n_floats * 4);
++        if (telem_raw_dev_ && telem_eff_dev_ &&
++            cudaHostAlloc(&telem_raw_host_, n_floats * 4, cudaHostAllocDefault) == cudaSuccess &&
++            cudaHostAlloc(&telem_eff_host_, n_floats * 4, cudaHostAllocDefault) == cudaSuccess) {
++            host_pinned_.push_back(telem_raw_host_);
++            host_pinned_.push_back(telem_eff_host_);
++            cudaMemset(telem_raw_dev_, 0, n_floats * 4);
++            cudaMemset(telem_eff_dev_, 0, n_floats * 4);
++            telem_path_ = tp;
++            basalt::log::info("basalt museglimmer", "telemetry: live neuron snapshot enabled at %s", tp);
++        }
++    }
++    steer_path_ = path;
++    if (!upload_steer_file(path, err)) return false;
++    bool ok = false;
++    steer_mtime_ns_ = file_mtime_ns(path, ok);
++    steer_last_check_ms_ = steady_now_ms();
++    steer_enabled_ = true;
++    return true;
++}
++
++bool MuseGlimmerModel::upload_steer_file(const std::string& path, std::string& err) const {
+     std::ifstream f(path, std::ios::binary);
+     if (!f) {
+         err = "cannot open steer file " + path;
+@@ -27,69 +186,395 @@ bool MuseGlimmerModel::load_steer_file(const std::string& path, std::string& err
+     f.read(reinterpret_cast<char*>(&nl), 4);
+     f.read(reinterpret_cast<char*>(&width), 4);
+     f.read(reinterpret_cast<char*>(&flags), 4);
+-    if (!f || std::memcmp(magic, "MGST", 4) != 0 || ver != 1 || (int) nl != pack_.geo.n_layers || (int) width != pack_.geo.n_embd) {
+-        err = "invalid MGST steer header in " + path;
++    if (!f || std::memcmp(magic, "MGST", 4) != 0 || (ver < 1 || ver > 3) || (int) nl != pack_.geo.n_layers ||
++        (int) width != pack_.geo.n_embd) {
++        err = "invalid MGST header in " + path;
+         return false;
+     }
+     float global_scale = 1.0f;
+     if (const char* sc = std::getenv("BASALT_MUSEGLIMMER_STEER_SCALE"); sc && *sc) global_scale = std::strtof(sc, nullptr);
+-    auto upload = [&](std::vector<float>& vec, bool unit_norm, const float*& dst) -> bool {
+-        if (unit_norm) {
+-            double ss = 0.0;
+-            for (float v : vec) ss += (double) v * (double) v;
+-            const double n = std::sqrt(ss);
+-            if (n < 1e-6) {
+-                dst = nullptr;
+-                return true;
+-            }
+-            for (float& v : vec) v = (float) ((double) v / n);
+-        }
+-        float* dp = (float*) device_buf((uint64_t) width * 4);
+-        if (!dp || core::device_copy(dp, vec.data(), (size_t) width * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+-            err = "out of device memory loading steer vector";
+-            return false;
+-        }
+-        dst = dp;
+-        return true;
+-    };
+-    int active = 0;
++
++    int active_layers = 0, total_proj = 0, total_neurons = 0, total_heads = 0, total_cond = 0, total_loreft = 0;
+     std::vector<float> buf((size_t) width);
++    std::vector<float> bank_buf((size_t) steer_proj_cap_ * (size_t) width);
++    std::vector<float> lr_buf((size_t) kMaxLoreftRank * (size_t) width);
++
+     for (uint32_t l = 0; l < nl; ++l) {
+-        float vals[4] = {};
+-        f.read(reinterpret_cast<char*>(vals), sizeof(vals));
+-        if (!f) {
+-            err = "truncated steer file " + path;
++        const LayerWeights& w = layers_[(size_t) l];
++        cudaSetDevice(device_of(card_of((int) l)));
++        SteerSublayerDev attn_cfg{};
++        SteerSublayerDev mlp_cfg{};
++        NeuronEditsDev neur_cfg{};
++        HeadGainsDev head_cfg{};
++        for (int h = 0; h < kMaxSteerHeads; ++h) head_cfg.gain[h] = 1.f;
++        attn_cfg.proj_bank = w.steer_attn_proj_bank;
++        attn_cfg.add_vec = w.steer_attn_add_buf;
++        attn_cfg.cond_vec = w.steer_attn_cond_buf;
++        attn_cfg.loreft_R = w.steer_attn_loreft_R;
++        attn_cfg.loreft_W = w.steer_attn_loreft_W;
++        mlp_cfg.proj_bank = w.steer_mlp_proj_bank;
++        mlp_cfg.add_vec = w.steer_mlp_add_buf;
++        mlp_cfg.cond_vec = w.steer_mlp_cond_buf;
++        mlp_cfg.loreft_R = w.steer_mlp_loreft_R;
++        mlp_cfg.loreft_W = w.steer_mlp_loreft_W;
++        neur_cfg.cond_vec = w.steer_neuron_cond_buf;
++
++        if (ver == 1) {
++            float vals[4] = {};
++            f.read(reinterpret_cast<char*>(vals), sizeof(vals));
++            if (!f) { err = "truncated MGST v1 file " + path; return false; }
++            if (flags & kFlagAttnProj) {
++                f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) width * 4);
++                if (!f) { err = "truncated MGST v1 attn_proj"; return false; }
++                if (unit_normalize(buf) && vals[0] * global_scale != 0.f) {
++                    if (core::device_copy(w.steer_attn_proj_bank, buf.data(), (size_t) width * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
++                        err = "H2D copy failed (attn_proj)"; return false;
++                    }
++                    attn_cfg.n_proj = 1;
++                    attn_cfg.proj_scales[0] = vals[0] * global_scale;
++                    ++total_proj;
++                }
++            }
++            if (flags & kFlagMlpProj) {
++                f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) width * 4);
++                if (!f) { err = "truncated MGST v1 mlp_proj"; return false; }
++                if (unit_normalize(buf) && vals[1] * global_scale != 0.f) {
++                    if (core::device_copy(w.steer_mlp_proj_bank, buf.data(), (size_t) width * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
++                        err = "H2D copy failed (mlp_proj)"; return false;
++                    }
++                    mlp_cfg.n_proj = 1;
++                    mlp_cfg.proj_scales[0] = vals[1] * global_scale;
++                    ++total_proj;
++                }
++            }
++            if (flags & kFlagAttnAdd) {
++                f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) width * 4);
++                if (!f) { err = "truncated MGST v1 attn_add"; return false; }
++                if (vals[2] * global_scale != 0.f) {
++                    if (core::device_copy(w.steer_attn_add_buf, buf.data(), (size_t) width * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
++                        err = "H2D copy failed (attn_add)"; return false;
++                    }
++                    attn_cfg.add_scale = vals[2] * global_scale;
++                }
++            }
++            if (flags & kFlagMlpAdd) {
++                f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) width * 4);
++                if (!f) { err = "truncated MGST v1 mlp_add"; return false; }
++                if (vals[3] * global_scale != 0.f) {
++                    if (core::device_copy(w.steer_mlp_add_buf, buf.data(), (size_t) width * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
++                        err = "H2D copy failed (mlp_add)"; return false;
++                    }
++                    mlp_cfg.add_scale = vals[3] * global_scale;
++                }
++            }
++        } else {
++            auto read_multi_proj = [&](SteerSublayerDev& cfg, float* dst_bank) -> bool {
++                uint32_t k = 0;
++                f.read(reinterpret_cast<char*>(&k), 4);
++                if (!f || (int) k > kMaxSteerProj) { err = "invalid MGST v2 proj count"; return false; }
++                if (k == 0) return true;
++                std::vector<float> scs(k);
++                f.read(reinterpret_cast<char*>(scs.data()), (std::streamsize) k * 4);
++                if (!f) { err = "truncated MGST v2 proj scales"; return false; }
++                int kept = 0;
++                for (uint32_t i = 0; i < k; ++i) {
++                    f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) width * 4);
++                    if (!f) { err = "truncated MGST v2 proj vector"; return false; }
++                    if (kept < steer_proj_cap_ && unit_normalize(buf) && scs[i] * global_scale != 0.f) {
++                        std::memcpy(bank_buf.data() + (size_t) kept * width, buf.data(), (size_t) width * 4);
++                        cfg.proj_scales[kept] = scs[i] * global_scale;
++                        ++kept;
++                    }
++                }
++                if (kept > 0) {
++                    if (core::device_copy(dst_bank, bank_buf.data(), (size_t) kept * width * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
++                        err = "H2D copy failed (v2 proj bank)"; return false;
++                    }
++                    cfg.n_proj = kept;
++                    total_proj += kept;
++                }
++                return true;
++            };
++            auto read_add = [&](SteerSublayerDev& cfg, float* dst_add) -> bool {
++                float sc = 0.f;
++                f.read(reinterpret_cast<char*>(&sc), 4);
++                if (!f) { err = "truncated MGST v2 add scale"; return false; }
++                if (sc == 0.f) return true;
++                f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) width * 4);
++                if (!f) { err = "truncated MGST v2 add vector"; return false; }
++                if (sc * global_scale != 0.f) {
++                    if (core::device_copy(dst_add, buf.data(), (size_t) width * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
++                        err = "H2D copy failed (v2 add)"; return false;
++                    }
++                    cfg.add_scale = sc * global_scale;
++                }
++                return true;
++            };
++            if ((flags & kFlagAttnProj) && !read_multi_proj(attn_cfg, w.steer_attn_proj_bank)) return false;
++            if ((flags & kFlagMlpProj) && !read_multi_proj(mlp_cfg, w.steer_mlp_proj_bank)) return false;
++            if ((flags & kFlagAttnAdd) && !read_add(attn_cfg, w.steer_attn_add_buf)) return false;
++            if ((flags & kFlagMlpAdd) && !read_add(mlp_cfg, w.steer_mlp_add_buf)) return false;
++            if (flags & kFlagNeurons) {
++                uint32_t cnt = 0;
++                f.read(reinterpret_cast<char*>(&cnt), 4);
++                if (!f) { err = "truncated MGST v2 neuron count"; return false; }
++                int kept = 0;
++                for (uint32_t i = 0; i < cnt; ++i) {
++                    uint32_t idx = 0;
++                    float g = 1.f;
++                    f.read(reinterpret_cast<char*>(&idx), 4);
++                    f.read(reinterpret_cast<char*>(&g), 4);
++                    if (!f) { err = "truncated MGST v2 neuron edit"; return false; }
++                    if (kept < kMaxNeuronEdits && (int64_t) idx < pack_.geo.n_ff) {
++                        neur_cfg.idx[kept] = idx;
++                        neur_cfg.gain[kept] = g;
++                        ++kept;
++                    }
++                }
++                neur_cfg.count = kept;
++                total_neurons += kept;
++            }
++            if (ver >= 3) {
++                if (flags & kFlagHeadGains) {
++                    uint32_t hcnt = 0;
++                    f.read(reinterpret_cast<char*>(&hcnt), 4);
++                    if (!f) { err = "truncated MGST v3 head count"; return false; }
++                    for (uint32_t i = 0; i < hcnt; ++i) {
++                        uint32_t hi = 0;
++                        float hg = 1.f;
++                        f.read(reinterpret_cast<char*>(&hi), 4);
++                        f.read(reinterpret_cast<char*>(&hg), 4);
++                        if (!f) { err = "truncated MGST v3 head gain"; return false; }
++                        if ((int) hi < pack_.geo.n_head && (int) hi < kMaxSteerHeads && hg != 1.f) {
++                            head_cfg.gain[hi] = hg;
++                            head_cfg.enabled = 1;
++                            ++total_heads;
++                        }
++                    }
++                }
++                auto read_sub_cond = [&](SteerSublayerDev& cfg, float* dst_cv) -> bool {
++                    uint32_t pm = kPhaseAll, cm = 0u;
++                    float tau = 0.f, beta = 0.f;
++                    f.read(reinterpret_cast<char*>(&pm), 4);
++                    f.read(reinterpret_cast<char*>(&cm), 4);
++                    f.read(reinterpret_cast<char*>(&tau), 4);
++                    f.read(reinterpret_cast<char*>(&beta), 4);
++                    if (!f) { err = "truncated MGST v3 sublayer cond header"; return false; }
++                    cfg.phase_mask = pm;
++                    cfg.cond_slot_mask = cm;
++                    cfg.cond_tau = tau;
++                    cfg.cond_beta = beta;
++                    if (beta > 0.f) {
++                        f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) width * 4);
++                        if (!f) { err = "truncated MGST v3 sublayer cond vec"; return false; }
++                        if (dst_cv && unit_normalize(buf)) {
++                            if (core::device_copy(dst_cv, buf.data(), (size_t) width * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
++                                err = "H2D copy failed (v3 cond)"; return false;
++                            }
++                            ++total_cond;
++                        } else {
++                            cfg.cond_beta = 0.f;
++                            cfg.cond_slot_mask = 0u;
++                        }
++                    }
++                    return true;
++                };
++                if ((flags & kFlagAttnCond) && !read_sub_cond(attn_cfg, w.steer_attn_cond_buf)) return false;
++                if ((flags & kFlagMlpCond) && !read_sub_cond(mlp_cfg, w.steer_mlp_cond_buf)) return false;
++                if (flags & kFlagNeuronCond) {
++                    uint32_t pm = kPhaseAll;
++                    float tau = 0.f, beta = 0.f;
++                    f.read(reinterpret_cast<char*>(&pm), 4);
++                    f.read(reinterpret_cast<char*>(&tau), 4);
++                    f.read(reinterpret_cast<char*>(&beta), 4);
++                    if (!f) { err = "truncated MGST v3 neuron cond header"; return false; }
++                    neur_cfg.phase_mask = pm;
++                    neur_cfg.cond_tau = tau;
++                    neur_cfg.cond_beta = beta;
++                    if (beta > 0.f) {
++                        f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) width * 4);
++                        if (!f) { err = "truncated MGST v3 neuron cond vec"; return false; }
++                        if (w.steer_neuron_cond_buf && unit_normalize(buf)) {
++                            if (core::device_copy(w.steer_neuron_cond_buf, buf.data(), (size_t) width * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
++                                err = "H2D copy failed (v3 neuron cond)"; return false;
++                            }
++                            ++total_cond;
++                        } else {
++                            neur_cfg.cond_beta = 0.f;
++                        }
++                    }
++                }
++                auto read_loreft = [&](SteerSublayerDev& cfg, float* dst_R, float* dst_W) -> bool {
++                    uint32_t rk = 0;
++                    float sc = 0.f;
++                    f.read(reinterpret_cast<char*>(&rk), 4);
++                    f.read(reinterpret_cast<char*>(&sc), 4);
++                    if (!f || (int) rk > kMaxLoreftRank) { err = "invalid MGST v3 loreft rank"; return false; }
++                    if (rk == 0) return true;
++                    f.read(reinterpret_cast<char*>(cfg.loreft_b), (std::streamsize) rk * 4);
++                    f.read(reinterpret_cast<char*>(lr_buf.data()), (std::streamsize) rk * width * 4);
++                    if (!f) { err = "truncated MGST v3 loreft R"; return false; }
++                    if (dst_R && sc * global_scale != 0.f &&
++                        core::device_copy(dst_R, lr_buf.data(), (size_t) rk * width * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
++                        err = "H2D copy failed (v3 loreft R)"; return false;
++                    }
++                    f.read(reinterpret_cast<char*>(lr_buf.data()), (std::streamsize) rk * width * 4);
++                    if (!f) { err = "truncated MGST v3 loreft W"; return false; }
++                    if (dst_W && sc * global_scale != 0.f) {
++                        if (core::device_copy(dst_W, lr_buf.data(), (size_t) rk * width * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
++                            err = "H2D copy failed (v3 loreft W)"; return false;
++                        }
++                        cfg.loreft_rank = (int32_t) rk;
++                        cfg.loreft_scale = sc * global_scale;
++                        ++total_loreft;
++                    }
++                    return true;
++                };
++                if ((flags & kFlagAttnLoreft) && !read_loreft(attn_cfg, w.steer_attn_loreft_R, w.steer_attn_loreft_W)) return false;
++                if ((flags & kFlagMlpLoreft) && !read_loreft(mlp_cfg, w.steer_mlp_loreft_R, w.steer_mlp_loreft_W)) return false;
++            }
++        }
++
++        if (telem_raw_dev_ && telem_eff_dev_) {
++            neur_cfg.trace_raw = telem_raw_dev_ + (size_t) l * kMaxNeuronEdits;
++            neur_cfg.trace_eff = telem_eff_dev_ + (size_t) l * kMaxNeuronEdits;
++        }
++        if (l < steer_neurons_host_.size()) steer_neurons_host_[l] = neur_cfg;
++        if (core::device_copy(w.steer_attn_dev, &attn_cfg, sizeof(attn_cfg), cudaMemcpyHostToDevice) != cudaSuccess ||
++            core::device_copy(w.steer_mlp_dev, &mlp_cfg, sizeof(mlp_cfg), cudaMemcpyHostToDevice) != cudaSuccess ||
++            core::device_copy(w.neuron_edits_dev, &neur_cfg, sizeof(neur_cfg), cudaMemcpyHostToDevice) != cudaSuccess ||
++            core::device_copy(w.head_gains_dev, &head_cfg, sizeof(head_cfg), cudaMemcpyHostToDevice) != cudaSuccess) {
++            err = "H2D copy failed (steer config)";
+             return false;
+         }
++        if (attn_cfg.n_proj > 0 || attn_cfg.add_scale != 0.f || attn_cfg.loreft_rank > 0 || mlp_cfg.n_proj > 0 ||
++            mlp_cfg.add_scale != 0.f || mlp_cfg.loreft_rank > 0 || neur_cfg.count > 0 || head_cfg.enabled)
++            ++active_layers;
++    }
++    cudaSetDevice(device_);
++    basalt::log::info("basalt museglimmer",
++                      "steer: loaded v%u %s (flags=0x%x, scale=%.3f, layers=%d/%u, proj=%d, neurons=%d, heads=%d, cond=%d, loreft=%d)",
++                      ver, path.c_str(), flags, global_scale, active_layers, nl, total_proj, total_neurons, total_heads,
++                      total_cond, total_loreft);
++    return true;
++}
++
++void MuseGlimmerModel::reload_steer_if_changed() const {
++    if (!steer_enabled_ || steer_path_.empty()) return;
++    const int64_t now = steady_now_ms();
++    if (now - steer_last_check_ms_ < 1000) return;
++    std::lock_guard<std::mutex> lock(steer_mu_);
++    if (now - steer_last_check_ms_ < 1000) return;
++    steer_last_check_ms_ = now;
++    bool ok = false;
++    const int64_t mt = file_mtime_ns(steer_path_, ok);
++    if (!ok || mt == steer_mtime_ns_) return;
++    std::string err;
++    if (upload_steer_file(steer_path_, err)) {
++        steer_mtime_ns_ = mt;
++    } else {
++        basalt::log::warn("basalt museglimmer", "steer: hot-reload skipped (%s)", err.c_str());
++    }
++}
++
++void MuseGlimmerModel::publish_telemetry(cudaStream_t st, int32_t last_token) const {
++    if (telem_path_.empty() || !telem_raw_dev_ || !telem_eff_dev_) return;
++    const int64_t now = steady_now_ms();
++    if (now - telem_last_ms_ < 33) return;  // cap at ~30 Hz (zero tok/s impact!)
++    telem_last_ms_ = now;
++    const int nl = pack_.geo.n_layers;
++    const size_t n_floats = (size_t) nl * (size_t) kMaxNeuronEdits;
++    if (cudaMemcpyAsync(telem_raw_host_, telem_raw_dev_, n_floats * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
++        cudaMemcpyAsync(telem_eff_host_, telem_eff_dev_, n_floats * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess)
++        return;
++    if (cudaStreamSynchronize(st) != cudaSuccess) return;
++    std::vector<uint8_t> frame(sizeof(TelemetryHeader) + (size_t) nl * sizeof(TelemetryLayer), 0);
++    auto* h = reinterpret_cast<TelemetryHeader*>(frame.data());
++    std::memcpy(h->magic, "MGTL", 4);
++    h->version = 1;
++    h->seq = ++telem_seq_;
++    h->ts_us = wall_now_us();
++    h->n_layers = (uint32_t) nl;
++    h->max_edits = (uint32_t) kMaxNeuronEdits;
++    h->last_token = last_token;
++    h->steer_mtime_ns = steer_mtime_ns_;
++    auto* layers_out = reinterpret_cast<TelemetryLayer*>(frame.data() + sizeof(TelemetryHeader));
++    for (int l = 0; l < nl; ++l) {
++        const NeuronEditsDev& src = steer_neurons_host_[(size_t) l];
++        TelemetryLayer& dst = layers_out[(size_t) l];
++        dst.count = (uint32_t) src.count;
++        if (src.count > 0) {
++            std::memcpy(dst.idx, src.idx, (size_t) src.count * 4);
++            std::memcpy(dst.gain, src.gain, (size_t) src.count * 4);
++            std::memcpy(dst.raw, telem_raw_host_ + (size_t) l * kMaxNeuronEdits, (size_t) src.count * 4);
++            std::memcpy(dst.eff, telem_eff_host_ + (size_t) l * kMaxNeuronEdits, (size_t) src.count * 4);
++        }
++    }
++    const std::string tmp = telem_path_ + ".tmp";
++    std::ofstream of(tmp, std::ios::binary | std::ios::trunc);
++    if (of) {
++        of.write(reinterpret_cast<const char*>(frame.data()), (std::streamsize) frame.size());
++        of.close();
++        std::error_code ec;
++        std::filesystem::rename(tmp, telem_path_, ec);
++    }
++}
++
++bool MuseGlimmerModel::enable_head_probe(std::string& err) {
++    const int nl = pack_.geo.n_layers;
++    SteerSublayerDev empty_sub{};
++    NeuronEditsDev empty_neur{};
++    HeadGainsDev identity_heads{};
++    for (int h = 0; h < kMaxSteerHeads; ++h) identity_heads.gain[h] = 1.f;
++    for (int l = 0; l < nl; ++l) {
+         LayerWeights& w = layers_[(size_t) l];
+-        load_dev_ = device_of(card_of((int) l));
+-        w.steer_attn_s = vals[0] * global_scale;
+-        w.steer_mlp_s  = vals[1] * global_scale;
+-        w.steer_attn_a = vals[2] * global_scale;
+-        w.steer_mlp_a  = vals[3] * global_scale;
+-        if (flags & 1u) {
+-            f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) width * 4);
+-            if (!f || !upload(buf, true, w.steer_attn_proj)) return false;
++        load_dev_ = device_of(card_of(l));
++        if (!w.steer_attn_dev) {
++            w.steer_attn_dev = (SteerSublayerDev*) device_buf(sizeof(SteerSublayerDev));
++            if (!w.steer_attn_dev || core::device_copy(w.steer_attn_dev, &empty_sub, sizeof(empty_sub), cudaMemcpyHostToDevice) != cudaSuccess) {
++                err = "failed allocating probe steer_attn_dev"; return false;
++            }
+         }
+-        if (flags & 2u) {
+-            f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) width * 4);
+-            if (!f || !upload(buf, true, w.steer_mlp_proj)) return false;
++        if (!w.steer_mlp_dev) {
++            w.steer_mlp_dev = (SteerSublayerDev*) device_buf(sizeof(SteerSublayerDev));
++            if (!w.steer_mlp_dev || core::device_copy(w.steer_mlp_dev, &empty_sub, sizeof(empty_sub), cudaMemcpyHostToDevice) != cudaSuccess) {
++                err = "failed allocating probe steer_mlp_dev"; return false;
++            }
+         }
+-        if (flags & 4u) {
+-            f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) width * 4);
+-            if (!f || !upload(buf, false, w.steer_attn_add)) return false;
++        if (!w.neuron_edits_dev) {
++            w.neuron_edits_dev = (NeuronEditsDev*) device_buf(sizeof(NeuronEditsDev));
++            if (!w.neuron_edits_dev || core::device_copy(w.neuron_edits_dev, &empty_neur, sizeof(empty_neur), cudaMemcpyHostToDevice) != cudaSuccess) {
++                err = "failed allocating probe neuron_edits_dev"; return false;
++            }
+         }
+-        if (flags & 8u) {
+-            f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) width * 4);
+-            if (!f || !upload(buf, false, w.steer_mlp_add)) return false;
++        if (!w.head_gains_dev) {
++            w.head_gains_dev = (HeadGainsDev*) device_buf(sizeof(HeadGainsDev));
++            if (!w.head_gains_dev || core::device_copy(w.head_gains_dev, &identity_heads, sizeof(identity_heads), cudaMemcpyHostToDevice) != cudaSuccess) {
++                err = "failed allocating probe head_gains_dev"; return false;
++            }
+         }
+-        if ((w.steer_attn_proj && w.steer_attn_s != 0.f) || (w.steer_mlp_proj && w.steer_mlp_s != 0.f) ||
+-            (w.steer_attn_add && w.steer_attn_a != 0.f) || (w.steer_mlp_add && w.steer_mlp_a != 0.f))
+-            ++active;
+     }
+     load_dev_ = device_;
+-    basalt::log::info("basalt museglimmer", "steer: loaded %s (flags=0x%x, scale=%.3f, active=%d/%u layers)",
+-                      path.c_str(), flags, global_scale, active, nl);
++    steer_enabled_ = true;
++    return true;
++}
++
++bool MuseGlimmerModel::set_head_gains_override(int layer, const HeadGainsDev& cfg, std::string& err) {
++    if (layer < 0 || layer >= pack_.geo.n_layers) {
++        err = "head override layer out of range";
++        return false;
++    }
++    LayerWeights& w = layers_[(size_t) layer];
++    if (!w.head_gains_dev) {
++        err = "head_gains_dev not initialized; call enable_head_probe first";
++        return false;
++    }
++    cudaSetDevice(device_of(card_of(layer)));
++    if (core::device_copy(w.head_gains_dev, &cfg, sizeof(cfg), cudaMemcpyHostToDevice) != cudaSuccess) {
++        err = "H2D copy failed (head_gains_dev override)";
++        return false;
++    }
++    cudaSetDevice(device_);
+     return true;
+ }
+ 
+diff --git a/tests/models/museglimmer/glue_parity.cu b/tests/models/museglimmer/glue_parity.cu
+index 363035310..573133be8 100644
+--- a/tests/models/museglimmer/glue_parity.cu
++++ b/tests/models/museglimmer/glue_parity.cu
+@@ -5,6 +5,7 @@
+ #include "basalt/kernels/window_gemm.hpp"
+ #include "basalt/models/museglimmer/kernels.hpp"
+ 
++#include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+ 
+@@ -237,6 +238,312 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
+     for (void* p : {(void*) dq, (void*) dg, (void*) dk, (void*) dv, (void*) dp, (void*) scr, (void*) aa, (void*) ab}) cudaFree(p);
+ }
+ 
++
++void steer_v2_parity(std::mt19937& g) {
++    const int rows = 7, E = 6656, F = 19968;
++    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
++
++    // 1. project_steer_multi_rows (3 orthonormal projections + additive)
++    std::vector<float> y((size_t) rows * E), bank((size_t) 3 * E), addv(E);
++    for (float& v : y) v = dist(g);
++    for (float& v : addv) v = dist(g);
++    std::vector<double> q[3];
++    for (int k = 0; k < 3; ++k) {
++        q[k].resize(E);
++        for (int i = 0; i < E; ++i) q[k][i] = dist(g);
++        for (int j = 0; j < k; ++j) {
++            double d = 0.0;
++            for (int i = 0; i < E; ++i) d += q[k][i] * q[j][i];
++            for (int i = 0; i < E; ++i) q[k][i] -= d * q[j][i];
++        }
++        double n = 0.0;
++        for (int i = 0; i < E; ++i) n += q[k][i] * q[k][i];
++        n = std::sqrt(n);
++        for (int i = 0; i < E; ++i) {
++            q[k][i] /= n;
++            bank[(size_t) k * E + i] = (float) q[k][i];
++        }
++    }
++    const float sc[3] = {0.85f, 0.50f, 0.25f};
++    const float add_s = 0.30f;
++
++    std::vector<float> ref = y;
++    for (int r = 0; r < rows; ++r) {
++        for (int k = 0; k < 3; ++k) {
++            double dot = 0.0;
++            for (int i = 0; i < E; ++i) dot += (double) ref[(size_t) r * E + i] * (double) bank[(size_t) k * E + i];
++            for (int i = 0; i < E; ++i) ref[(size_t) r * E + i] -= (float) ((double) sc[k] * dot * (double) bank[(size_t) k * E + i]);
++        }
++        for (int i = 0; i < E; ++i) ref[(size_t) r * E + i] += add_s * addv[i];
++    }
++
++    float *dy = up(y), *dbank = up(bank), *dadd = up(addv);
++    mg::SteerSublayerDev cfg{};
++    cfg.n_proj = 3;
++    cfg.proj_scales[0] = sc[0]; cfg.proj_scales[1] = sc[1]; cfg.proj_scales[2] = sc[2];
++    cfg.add_scale = add_s;
++    cfg.proj_bank = dbank;
++    cfg.add_vec = dadd;
++    mg::SteerSublayerDev* dcfg = nullptr;
++    cudaMalloc(&dcfg, sizeof(cfg));
++    cudaMemcpy(dcfg, &cfg, sizeof(cfg), cudaMemcpyHostToDevice);
++    mg::project_steer_multi_rows(dy, nullptr, dcfg, rows, E, mg::kPhaseDecode, nullptr);
++    std::vector<float> got((size_t) rows * E);
++    cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost);
++    double max_err = 0.0;
++    for (size_t i = 0; i < got.size(); ++i) max_err = std::max(max_err, std::fabs((double) got[i] - (double) ref[i]));
++    if (max_err > 1e-5) {
++        std::printf("FAIL steer_multi max_err=%.3e\n", max_err);
++        ++fails;
++    }
++    cudaFree(dy); cudaFree(dbank); cudaFree(dadd); cudaFree(dcfg);
++
++    // 2. scale_neurons_bf16 & mute_neurons_nvfp4 (including adjacent even/odd pair 10,11)
++    const int r2 = 4;
++    std::vector<uint16_t> act_h((size_t) r2 * F), act_ref((size_t) r2 * F);
++    std::vector<uint8_t> a4d((size_t) r2 * (F / 2)), a4d_ref((size_t) r2 * (F / 2));
++    for (uint16_t& v : act_h) v = __bfloat16_as_ushort(__float2bfloat16(dist(g)));
++    act_ref = act_h;
++    for (uint8_t& b : a4d) b = (uint8_t) (g() & 0xFF);
++    a4d_ref = a4d;
++
++    mg::NeuronEditsDev ncfg{};
++    ncfg.count = 4;
++    ncfg.idx[0] = 10; ncfg.gain[0] = 0.0f;
++    ncfg.idx[1] = 11; ncfg.gain[1] = 0.0f;
++    ncfg.idx[2] = 201; ncfg.gain[2] = 0.0f;
++    ncfg.idx[3] = 500; ncfg.gain[3] = 1.5f;
++    for (int r = 0; r < r2; ++r) {
++        for (int e = 0; e < ncfg.count; ++e) {
++            const uint32_t c = ncfg.idx[e];
++            const float gn = ncfg.gain[e];
++            uint16_t& cell = act_ref[(size_t) r * F + c];
++            cell = (gn == 0.f) ? 0u : __bfloat16_as_ushort(__float2bfloat16(__bfloat162float(__ushort_as_bfloat16(cell)) * gn));
++            if (gn == 0.f) {
++                uint8_t& byte = a4d_ref[(size_t) r * (F / 2) + (c >> 1)];
++                byte = (c & 1u) ? (uint8_t) (byte & 0x0Fu) : (uint8_t) (byte & 0xF0u);
++            }
++        }
++    }
++    uint16_t* dact = up(act_h);
++    uint8_t* da4 = up(a4d);
++    mg::NeuronEditsDev* dncfg = nullptr;
++    cudaMalloc(&dncfg, sizeof(ncfg));
++    cudaMemcpy(dncfg, &ncfg, sizeof(ncfg), cudaMemcpyHostToDevice);
++    mg::scale_neurons_bf16(dact, nullptr, E, F, dncfg, r2, nullptr);
++    mg::mute_neurons_nvfp4(da4, F, dncfg, r2, nullptr);
++    std::vector<uint16_t> act_got(act_h.size());
++    std::vector<uint8_t> a4_got(a4d.size());
++    cudaMemcpy(act_got.data(), dact, act_got.size() * 2, cudaMemcpyDeviceToHost);
++    cudaMemcpy(a4_got.data(), da4, a4_got.size(), cudaMemcpyDeviceToHost);
++    if (act_got != act_ref) { std::printf("FAIL scale_neurons_bf16 mismatch\n"); ++fails; }
++    if (a4_got != a4d_ref)  { std::printf("FAIL mute_neurons_nvfp4 mismatch\n"); ++fails; }
++    cudaFree(dact); cudaFree(da4); cudaFree(dncfg);
++}
++
++void steer_v3_parity(std::mt19937& g) {
++    const int E = 6656, rows = 4, n_head = 32, hd = 128, F = 1024;
++    std::uniform_real_distribution<float> dist(-1.f, 1.f);
++
++    // 1. CAST conditional gate + phase_mask + rank-4 LoReFT + multi-proj + add parity
++    std::vector<float> y((size_t) rows * E), xr((size_t) rows * E), cv(E), bank(2 * E), addv(E);
++    std::vector<float> R(4 * E), W(4 * E);
++    for (float& v : y) v = dist(g);
++    for (float& v : xr) v = dist(g);
++    for (float& v : cv) v = dist(g);
++    for (float& v : addv) v = dist(g);
++    for (float& v : W) v = dist(g) * 0.05f;
++    // Unit-normalize cv, bank[0..1], R[0..3] (orthonormal via GS)
++    auto norm_vec = [](float* p, int n) {
++        double ss = 0.0;
++        for (int i = 0; i < n; ++i) ss += (double) p[i] * p[i];
++        double inv = 1.0 / std::sqrt(ss);
++        for (int i = 0; i < n; ++i) p[i] = (float) ((double) p[i] * inv);
++    };
++    norm_vec(cv.data(), E);
++    // Make row 0 strongly aligned with cv (+0.8) and row 1 anti-aligned (-0.8) so gate diverges cleanly!
++    for (int i = 0; i < E; ++i) {
++        xr[i] = cv[i] * 2.0f + dist(g) * 0.1f;
++        xr[E + i] = -cv[i] * 2.0f + dist(g) * 0.1f;
++    }
++    for (int k = 0; k < 2; ++k) {
++        for (int i = 0; i < E; ++i) bank[k * E + i] = dist(g);
++        for (int j = 0; j < k; ++j) {
++            double d = 0.0;
++            for (int i = 0; i < E; ++i) d += (double) bank[k * E + i] * bank[j * E + i];
++            for (int i = 0; i < E; ++i) bank[k * E + i] -= (float) (d * bank[j * E + i]);
++        }
++        norm_vec(bank.data() + k * E, E);
++    }
++    for (int k = 0; k < 4; ++k) {
++        for (int i = 0; i < E; ++i) R[k * E + i] = dist(g);
++        for (int j = 0; j < k; ++j) {
++            double d = 0.0;
++            for (int i = 0; i < E; ++i) d += (double) R[k * E + i] * R[j * E + i];
++            for (int i = 0; i < E; ++i) R[k * E + i] -= (float) (d * R[j * E + i]);
++        }
++        norm_vec(R.data() + k * E, E);
++    }
++
++    mg::SteerSublayerDev cfg{};
++    cfg.n_proj = 2;
++    cfg.proj_scales[0] = 0.85f;  // unconditional (bit 0 = 0)
++    cfg.proj_scales[1] = 0.60f;  // CAST gated (bit 1 = 1)
++    cfg.add_scale = 0.25f;       // CAST gated (bit 8 = 1)
++    cfg.phase_mask = mg::kPhaseDecode;
++    cfg.cond_slot_mask = (1u << 1) | (1u << 8) | (1u << 9);
++    cfg.cond_tau = 0.10f;
++    cfg.cond_beta = 10.0f;
++    cfg.loreft_rank = 4;
++    cfg.loreft_scale = 0.70f;    // CAST gated (bit 9 = 1)
++    cfg.loreft_b[0] = 0.1f; cfg.loreft_b[1] = -0.2f; cfg.loreft_b[2] = 0.05f; cfg.loreft_b[3] = 0.3f;
++
++    std::vector<float> ref = y;
++    for (int r = 0; r < rows; ++r) {
++        double d_xc = 0.0, d_xx = 0.0;
++        for (int i = 0; i < E; ++i) {
++            d_xc += (double) xr[r * E + i] * cv[i];
++            d_xx += (double) xr[r * E + i] * xr[r * E + i];
++        }
++        double cos_v = d_xc / std::sqrt(d_xx + 1e-12);
++        double gate = 1.0 / (1.0 + std::exp(std::min(20.0, std::max(-20.0, -(double) cfg.cond_beta * (cos_v - cfg.cond_tau)))));
++        for (int k = 0; k < 2; ++k) {
++            double ps = cfg.proj_scales[k] * ((cfg.cond_slot_mask & (1u << k)) ? gate : 1.0);
++            double dot = 0.0;
++            for (int i = 0; i < E; ++i) dot += (double) ref[r * E + i] * bank[k * E + i];
++            for (int i = 0; i < E; ++i) ref[r * E + i] -= (float) (ps * dot * bank[k * E + i]);
++        }
++        double lsc = cfg.loreft_scale * gate;
++        double coeff[4];
++        for (int k = 0; k < 4; ++k) {
++            double d = 0.0;
++            for (int i = 0; i < E; ++i) d += ((double) W[k * E + i] - (double) R[k * E + i]) * (double) ref[r * E + i];
++            coeff[k] = lsc * (d + cfg.loreft_b[k]);
++        }
++        for (int k = 0; k < 4; ++k)
++            for (int i = 0; i < E; ++i) ref[r * E + i] += (float) (coeff[k] * R[k * E + i]);
++        for (int i = 0; i < E; ++i) ref[r * E + i] += (float) (cfg.add_scale * gate * addv[i]);
++    }
++
++    float *dy = up(y), *dxr = up(xr), *dcv = up(cv), *dbank = up(bank), *dadd = up(addv), *dR = up(R), *dW = up(W);
++    cfg.proj_bank = dbank; cfg.add_vec = dadd; cfg.cond_vec = dcv; cfg.loreft_R = dR; cfg.loreft_W = dW;
++    mg::SteerSublayerDev* dcfg = nullptr;
++    cudaMalloc(&dcfg, sizeof(cfg));
++    cudaMemcpy(dcfg, &cfg, sizeof(cfg), cudaMemcpyHostToDevice);
++    // Verify phase skip first (kPhasePrefill must leave dy untouched!)
++    mg::project_steer_multi_rows(dy, dxr, dcfg, rows, E, mg::kPhasePrefill, nullptr);
++    std::vector<float> got((size_t) rows * E);
++    cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost);
++    if (got != y) { std::printf("FAIL steer_v3 phase skip modified y\n"); ++fails; }
++    // Now run kPhaseDecode and check full CAST + LoReFT parity
++    mg::project_steer_multi_rows(dy, dxr, dcfg, rows, E, mg::kPhaseDecode, nullptr);
++    cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost);
++    double max_err = 0.0;
++    for (size_t i = 0; i < got.size(); ++i) max_err = std::max(max_err, std::fabs((double) got[i] - (double) ref[i]));
++    if (max_err > 2e-5) { std::printf("FAIL steer_v3 CAST+LoReFT max_err=%.3e\n", max_err); ++fails; }
++    cudaFree(dy); cudaFree(dbank); cudaFree(dadd); cudaFree(dR); cudaFree(dW); cudaFree(dcfg);
++
++    // 2. Conditional scale_neurons_bf16 parity (row 0 gate ~1 -> damped; row 1 gate ~0 -> untouched!)
++    std::vector<uint16_t> nh((size_t) rows * F), nh_ref((size_t) rows * F);
++    for (uint16_t& v : nh) v = __bfloat16_as_ushort(__float2bfloat16(dist(g)));
++    nh_ref = nh;
++    mg::NeuronEditsDev ncfg{};
++    ncfg.count = 2;
++    ncfg.idx[0] = 42; ncfg.gain[0] = 0.4f;
++    ncfg.idx[1] = 77; ncfg.gain[1] = 1.3f;
++    ncfg.phase_mask = mg::kPhaseDecode;
++    ncfg.cond_tau = 0.1f;
++    ncfg.cond_beta = 10.0f;
++    ncfg.cond_vec = dcv;
++    for (int r = 0; r < rows; ++r) {
++        double d_xc = 0.0, d_xx = 0.0;
++        for (int i = 0; i < E; ++i) { d_xc += (double) xr[r * E + i] * cv[i]; d_xx += (double) xr[r * E + i] * xr[r * E + i]; }
++        double cos_v = d_xc / std::sqrt(d_xx + 1e-12);
++        float gate = (float) (1.0 / (1.0 + std::exp(std::min(20.0, std::max(-20.0, -(double) ncfg.cond_beta * (cos_v - ncfg.cond_tau))))));
++        for (int e = 0; e < 2; ++e) {
++            float g_eff = 1.f + gate * (ncfg.gain[e] - 1.f);
++            uint16_t& c = nh_ref[(size_t) r * F + ncfg.idx[e]];
++            c = __bfloat16_as_ushort(__float2bfloat16(__bfloat162float(__ushort_as_bfloat16(c)) * g_eff));
++        }
++    }
++    uint16_t* dnh = up(nh);
++    mg::NeuronEditsDev* dncfg = nullptr;
++    cudaMalloc(&dncfg, sizeof(ncfg));
++    cudaMemcpy(dncfg, &ncfg, sizeof(ncfg), cudaMemcpyHostToDevice);
++    mg::scale_neurons_bf16(dnh, dxr, E, F, dncfg, rows, nullptr);
++    std::vector<uint16_t> nh_got(nh.size());
++    cudaMemcpy(nh_got.data(), dnh, nh_got.size() * 2, cudaMemcpyDeviceToHost);
++    double max_nerr = 0.0;
++    for (size_t i = 0; i < nh.size(); ++i)
++        max_nerr = std::max(max_nerr, std::fabs((double) __bfloat162float(__ushort_as_bfloat16(nh_got[i])) -
++                                                (double) __bfloat162float(__ushort_as_bfloat16(nh_ref[i]))));
++    if (max_nerr > 2e-2) { std::printf("FAIL steer_v3 cond_neurons max_err=%.3e\n", max_nerr); ++fails; }
++    cudaFree(dnh); cudaFree(dncfg); cudaFree(dxr); cudaFree(dcv);
++
++    // 3. scale_heads_bf16 & scale_heads_f32 parity
++    const size_t att_n = (size_t) rows * n_head * hd;
++    std::vector<float> att_f(att_n), att_f_ref(att_n);
++    std::vector<uint16_t> att_b(att_n), att_b_ref(att_n);
++    for (size_t i = 0; i < att_n; ++i) {
++        att_f[i] = dist(g);
++        att_b[i] = __bfloat16_as_ushort(__float2bfloat16(att_f[i]));
++    }
++    att_f_ref = att_f; att_b_ref = att_b;
++    mg::HeadGainsDev hcfg{};
++    hcfg.enabled = 1;
++    for (int h = 0; h < mg::kMaxSteerHeads; ++h) hcfg.gain[h] = 1.f;
++    hcfg.gain[3] = 0.0f;
++    hcfg.gain[17] = 1.35f;
++    for (int r = 0; r < rows; ++r) {
++        for (int h : {3, 17}) {
++            float gn = hcfg.gain[h];
++            for (int d = 0; d < hd; ++d) {
++                size_t idx = ((size_t) r * n_head + h) * hd + d;
++                att_f_ref[idx] = (gn == 0.f) ? 0.f : att_f_ref[idx] * gn;
++                att_b_ref[idx] = (gn == 0.f) ? 0u : __bfloat16_as_ushort(__float2bfloat16(__bfloat162float(__ushort_as_bfloat16(att_b_ref[idx])) * gn));
++            }
++        }
++    }
++    float* daf = up(att_f); uint16_t* dab = up(att_b);
++    mg::HeadGainsDev* dhcfg = nullptr;
++    cudaMalloc(&dhcfg, sizeof(hcfg));
++    cudaMemcpy(dhcfg, &hcfg, sizeof(hcfg), cudaMemcpyHostToDevice);
++    mg::scale_heads_f32(daf, n_head, hd, dhcfg, rows, nullptr);
++    mg::scale_heads_bf16(dab, n_head, hd, dhcfg, rows, nullptr);
++    std::vector<float> af_got(att_n); std::vector<uint16_t> ab_got(att_n);
++    cudaMemcpy(af_got.data(), daf, att_n * 4, cudaMemcpyDeviceToHost);
++    cudaMemcpy(ab_got.data(), dab, att_n * 2, cudaMemcpyDeviceToHost);
++    double max_herr = 0.0;
++    for (size_t i = 0; i < att_n; ++i) max_herr = std::max(max_herr, std::fabs((double) af_got[i] - (double) att_f_ref[i]));
++    if (max_herr > 1e-6) { std::printf("FAIL scale_heads_f32 max_err=%.3e\n", max_herr); ++fails; }
++    if (ab_got != att_b_ref) { std::printf("FAIL scale_heads_bf16 mismatch\n"); ++fails; }
++    cudaFree(daf); cudaFree(dab); cudaFree(dhcfg);
++
++    // 4. patch_residual_row parity (interpolation + RMSNorm renorm)
++    std::vector<float> px((size_t) 2 * E), pvec(E), nw(E), xn((size_t) 2 * E, 0.f);
++    for (float& v : px) v = dist(g);
++    for (float& v : pvec) v = dist(g);
++    for (float& v : nw) v = 1.f + 0.1f * dist(g);
++    const float alpha = 0.75f, eps = 1e-5f;
++    std::vector<float> px_ref = px, xn_ref = xn;
++    double ss = 0.0;
++    for (int i = 0; i < E; ++i) {
++        px_ref[E + i] = px[E + i] + alpha * (pvec[i] - px[E + i]);
++        ss += (double) px_ref[E + i] * px_ref[E + i];
++    }
++    double inv = 1.0 / std::sqrt(ss / E + eps);
++    for (int i = 0; i < E; ++i) xn_ref[E + i] = (float) (px_ref[E + i] * inv * nw[i]);
++    float *dpx = up(px), *dpv = up(pvec), *dnw = up(nw), *dxn = up(xn);
++    mg::patch_residual_row(dpx, dpv, alpha, dnw, eps, nullptr, dxn, 1, E, nullptr);
++    std::vector<float> px_got(px.size()), xn_got(xn.size());
++    cudaMemcpy(px_got.data(), dpx, px.size() * 4, cudaMemcpyDeviceToHost);
++    cudaMemcpy(xn_got.data(), dxn, xn.size() * 4, cudaMemcpyDeviceToHost);
++    double max_perr = 0.0;
++    for (size_t i = 0; i < xn.size(); ++i) max_perr = std::max(max_perr, std::fabs((double) xn_got[i] - (double) xn_ref[i]));
++    if (max_perr > 2e-5) { std::printf("FAIL patch_residual_row max_err=%.3e\n", max_perr); ++fails; }
++    cudaFree(dpx); cudaFree(dpv); cudaFree(dnw); cudaFree(dxn);
++}
++
+ }  // namespace
+ 
+ int main() {
+@@ -247,6 +554,8 @@ int main() {
+     }
+     std::mt19937 g(7);
+     for (int rows : {1, 2, 3, 5, 8, 16, 64, 2048}) glue(rows, g);
++    steer_v2_parity(g);
++    steer_v3_parity(g);
+     for (int rows : {1, 3, 4, 6, 16})
+         for (int window : {2048, 0})
+             for (int pos0 : {0, 40, 700, 2047, 5000})
+diff --git a/tests/models/museglimmer/probe_cli.cpp b/tests/models/museglimmer/probe_cli.cpp
+new file mode 100644
+index 000000000..4508204f2
+--- /dev/null
++++ b/tests/models/museglimmer/probe_cli.cpp
+@@ -0,0 +1,308 @@
++// tests/models/museglimmer/probe_cli.cpp - Native Blackwell FP32 residual harvester & causal interchange patching engine.
++// Mode 1 (Harvest): --pack FILE --tokens-file PROMPTS.txt --out RESID.f32
++// Mode 2 (Causal Patch + Head Sweep):
++//   --pack FILE --patch --clean-tokens A,B,C --corrupt-tokens D,E,F --target-tok T --foil-tok F --out REPORT.json
++//   [--alpha 1.0] [--head-sweep 1] [--top-k-layers 4] [--head-gain 0.0]
++#include "models/museglimmer/adapter.hpp"
++#include "models/museglimmer/model.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <memory>
++#include <numeric>
++#include <sstream>
++#include <string>
++#include <vector>
++
++using namespace basalt;
++
++namespace {
++
++std::vector<int32_t> parse_tokens(const std::string& line) {
++    std::vector<int32_t> out;
++    std::stringstream ss(line);
++    std::string tok;
++    while (std::getline(ss, tok, char(44))) {
++        if (tok.empty()) continue;
++        out.push_back((int32_t) std::strtol(tok.c_str(), nullptr, 10));
++    }
++    return out;
++}
++
++double log_prob_of(const std::vector<float>& logits, int32_t tok) {
++    if (tok < 0 || (size_t) tok >= logits.size()) return -1e9;
++    float mx = logits[0];
++    for (float v : logits)
++        if (v > mx) mx = v;
++    double sum = 0.0;
++    for (float v : logits) sum += std::exp((double) v - (double) mx);
++    return (double) logits[(size_t) tok] - (double) mx - std::log(sum);
++}
++
++bool run_one(model::ModelSession& s, const std::vector<int32_t>& ids, std::vector<float>& logits, int32_t& next_tok,
++             std::string& err) {
++    model::DecodeRequest dr;
++    dr.tokens = ids.data();
++    dr.n_tokens = (int) ids.size();
++    dr.pos = 0;
++    dr.next_token = &next_tok;
++    dr.logits = logits.data();
++    const model::Result e = s.decode_window(dr);
++    if (!e.ok()) {
++        err = e.message;
++        return false;
++    }
++    return true;
++}
++
++int run_patch_mode(models::museglimmer::MuseGlimmerModel& m, model::ModelSession& s,
++                   const std::vector<int32_t>& clean_ids, const std::vector<int32_t>& corrupt_ids, int32_t target_tok,
++                   int32_t foil_tok, float alpha, bool head_sweep, int top_k_layers, float head_gain,
++                   const std::string& out_file) {
++    const int nl = m.geo().n_layers;
++    const int width = m.geo().n_embd;
++    const int n_vocab = m.geo().n_vocab;
++    const int n_head = m.geo().n_head;
++    const size_t n_floats = (size_t) nl * (size_t) width;
++
++    float* clean_dev = nullptr;
++    if (cudaMalloc(&clean_dev, n_floats * sizeof(float)) != cudaSuccess) {
++        std::fprintf(stderr, "cudaMalloc failed for causal patch buffer\n");
++        return 1;
++    }
++    std::string err;
++    if (head_sweep && !m.enable_head_probe(err)) {
++        std::fprintf(stderr, "enable_head_probe: %s\n", err.c_str());
++        cudaFree(clean_dev);
++        return 1;
++    }
++
++    std::vector<float> logits((size_t) n_vocab, 0.f);
++    int32_t clean_next = -1, corrupt_next = -1;
++
++    // 1. Clean rollout: record all 52 post-layer FP32 residuals on GPU.
++    models::museglimmer::ProbeSink sink{clean_dev, width, nl, -1, nullptr, alpha};
++    m.set_probe_sink(&sink);
++    if (!run_one(s, clean_ids, logits, clean_next, err)) {
++        std::fprintf(stderr, "clean pass failed: %s\n", err.c_str());
++        cudaFree(clean_dev);
++        return 1;
++    }
++    const double lp_clean_t = log_prob_of(logits, target_tok);
++    const double lp_clean_f = log_prob_of(logits, foil_tok);
++    const double ld_clean = lp_clean_t - lp_clean_f;
++
++    // 2. Corrupt baseline (no patching).
++    sink.resid_dev = nullptr;
++    sink.patch_layer = -1;
++    sink.patch_vec_dev = nullptr;
++    if (!run_one(s, corrupt_ids, logits, corrupt_next, err)) {
++        std::fprintf(stderr, "corrupt baseline failed: %s\n", err.c_str());
++        cudaFree(clean_dev);
++        return 1;
++    }
++    const double lp_corr_t = log_prob_of(logits, target_tok);
++    const double lp_corr_f = log_prob_of(logits, foil_tok);
++    const double ld_corr = lp_corr_t - lp_corr_f;
++
++    // 3. Layer-by-layer causal interchange patching sweep (clean[l] -> corrupt[l]).
++    std::vector<double> layer_ld((size_t) nl, ld_corr);
++    std::vector<double> layer_delta((size_t) nl, 0.0);
++    for (int l = 0; l < nl; ++l) {
++        sink.patch_layer = l;
++        sink.patch_vec_dev = clean_dev + (size_t) l * (size_t) width;
++        sink.patch_alpha = alpha;
++        int32_t nt = -1;
++        if (!run_one(s, corrupt_ids, logits, nt, err)) {
++            std::fprintf(stderr, "patch layer %d failed: %s\n", l, err.c_str());
++            cudaFree(clean_dev);
++            return 1;
++        }
++        const double ld = log_prob_of(logits, target_tok) - log_prob_of(logits, foil_tok);
++        layer_ld[(size_t) l] = ld;
++        layer_delta[(size_t) l] = ld - ld_corr;
++    }
++    sink.patch_layer = -1;
++    sink.patch_vec_dev = nullptr;
++
++    // 4. Optional attention-head causal sensitivity sweep on top-K implicated layers.
++    struct HeadEffect {
++        int layer = 0;
++        int head = 0;
++        double delta_ld = 0.0;
++    };
++    std::vector<HeadEffect> head_effects;
++    if (head_sweep && top_k_layers > 0 && n_head > 0) {
++        std::vector<int> order((size_t) nl);
++        std::iota(order.begin(), order.end(), 0);
++        std::sort(order.begin(), order.end(), [&](int a, int b) {
++            return std::fabs(layer_delta[(size_t) a]) > std::fabs(layer_delta[(size_t) b]);
++        });
++        const int lim = std::min(top_k_layers, nl);
++        models::museglimmer::HeadGainsDev identity{};
++        for (int h = 0; h < models::museglimmer::kMaxSteerHeads; ++h) identity.gain[h] = 1.f;
++        for (int idx = 0; idx < lim; ++idx) {
++            const int l = order[(size_t) idx];
++            for (int h = 0; h < n_head && h < models::museglimmer::kMaxSteerHeads; ++h) {
++                models::museglimmer::HeadGainsDev hc = identity;
++                hc.enabled = 1;
++                hc.gain[h] = head_gain;
++                if (!m.set_head_gains_override(l, hc, err)) {
++                    std::fprintf(stderr, "set_head_gains_override: %s\n", err.c_str());
++                    cudaFree(clean_dev);
++                    return 1;
++                }
++                int32_t nt = -1;
++                if (!run_one(s, corrupt_ids, logits, nt, err)) {
++                    std::fprintf(stderr, "head sweep L%d H%d failed: %s\n", l, h, err.c_str());
++                    cudaFree(clean_dev);
++                    return 1;
++                }
++                const double ld = log_prob_of(logits, target_tok) - log_prob_of(logits, foil_tok);
++                head_effects.push_back({l, h, ld - ld_corr});
++            }
++            if (!m.set_head_gains_override(l, identity, err)) {
++                std::fprintf(stderr, "reset head gains L%d failed: %s\n", l, err.c_str());
++                cudaFree(clean_dev);
++                return 1;
++            }
++        }
++    }
++
++    m.set_probe_sink(nullptr);
++    cudaFree(clean_dev);
++
++    std::ofstream of(out_file);
++    if (!of) {
++        std::fprintf(stderr, "cannot open output JSON: %s\n", out_file.c_str());
++        return 1;
++    }
++    of << "{\n"
++       << "  \"n_layers\": " << nl << ",\n"
++       << "  \"n_head\": " << n_head << ",\n"
++       << "  \"target_tok\": " << target_tok << ",\n"
++       << "  \"foil_tok\": " << foil_tok << ",\n"
++       << "  \"alpha\": " << alpha << ",\n"
++       << "  \"clean_next_tok\": " << clean_next << ",\n"
++       << "  \"corrupt_next_tok\": " << corrupt_next << ",\n"
++       << "  \"clean_logit_diff\": " << ld_clean << ",\n"
++       << "  \"corrupt_logit_diff\": " << ld_corr << ",\n"
++       << "  \"layer_deltas\": [";
++    for (int l = 0; l < nl; ++l) of << (l ? ", " : "") << layer_delta[(size_t) l];
++    of << "],\n  \"head_sweep_gain\": " << head_gain << ",\n  \"head_effects\": [";
++    for (size_t i = 0; i < head_effects.size(); ++i) {
++        if (i) of << ", ";
++        of << "{\"layer\": " << head_effects[i].layer << ", \"head\": " << head_effects[i].head
++           << ", \"delta_ld\": " << head_effects[i].delta_ld << "}";
++    }
++    of << "]\n}\n";
++    std::printf("ok: causal patch complete (clean_ld=%.3f corrupt_ld=%.3f head_effects=%zu -> %s)\n", ld_clean, ld_corr,
++                head_effects.size(), out_file.c_str());
++    return 0;
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++    std::string pack, tokens_file, out_file, clean_str, corrupt_str;
++    int64_t max_ctx = 4096;
++    bool patch_mode = false, head_sweep = false;
++    int32_t target_tok = -1, foil_tok = -1;
++    float alpha = 1.0f, head_gain = 0.0f;
++    int top_k_layers = 4;
++    for (int i = 1; i < argc; ++i) {
++        const std::string k = argv[i];
++        if (k == "--patch") { patch_mode = true; continue; }
++        if (i + 1 >= argc) break;
++        const std::string v = argv[++i];
++        if (k == "--pack") pack = v;
++        else if (k == "--tokens-file") tokens_file = v;
++        else if (k == "--out") out_file = v;
++        else if (k == "--max-context") max_ctx = std::strtoll(v.c_str(), nullptr, 10);
++        else if (k == "--clean-tokens") clean_str = v;
++        else if (k == "--corrupt-tokens") corrupt_str = v;
++        else if (k == "--target-tok") target_tok = (int32_t) std::strtol(v.c_str(), nullptr, 10);
++        else if (k == "--foil-tok") foil_tok = (int32_t) std::strtol(v.c_str(), nullptr, 10);
++        else if (k == "--alpha") alpha = std::strtof(v.c_str(), nullptr);
++        else if (k == "--head-sweep") head_sweep = (std::strtol(v.c_str(), nullptr, 10) != 0);
++        else if (k == "--top-k-layers") top_k_layers = (int) std::strtol(v.c_str(), nullptr, 10);
++        else if (k == "--head-gain") head_gain = std::strtof(v.c_str(), nullptr);
++    }
++    if (pack.empty() || out_file.empty() || (!patch_mode && tokens_file.empty()) ||
++        (patch_mode && (clean_str.empty() || corrupt_str.empty() || target_tok < 0 || foil_tok < 0))) {
++        std::fprintf(stderr, "usage: museglimmer_probe --pack FILE --tokens-file PROMPTS.txt --out RESID.f32\n"
++                             "   or: museglimmer_probe --pack FILE --patch --clean-tokens IDS --corrupt-tokens IDS "
++                             "--target-tok T --foil-tok F --out REPORT.json [--head-sweep 1]\n");
++        return 2;
++    }
++
++    const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
++    model::LoadRequest req;
++    req.paths = {pack};
++    req.max_context = max_ctx;
++    req.sessions = 1;
++    model::Started started;
++    if (const model::Result e = a->start(req, started); !e.ok()) {
++        std::fprintf(stderr, "start: %s\n", e.message.c_str());
++        return 1;
++    }
++    auto& m = dynamic_cast<models::museglimmer::MuseGlimmerModel&>(*started.model);
++    model::ModelSession& s = *started.sessions.front();
++    if (const model::Result e = s.prepare(); !e.ok()) {
++        std::fprintf(stderr, "prepare: %s\n", e.message.c_str());
++        return 1;
++    }
++
++    if (patch_mode) {
++        return run_patch_mode(m, s, parse_tokens(clean_str), parse_tokens(corrupt_str), target_tok, foil_tok, alpha,
++                              head_sweep, top_k_layers, head_gain, out_file);
++    }
++
++    std::ifstream tf(tokens_file);
++    if (!tf) { std::fprintf(stderr, "cannot open tokens file: %s\n", tokens_file.c_str()); return 1; }
++    std::vector<std::vector<int32_t>> prompts;
++    std::string line;
++    while (std::getline(tf, line)) {
++        auto ids = parse_tokens(line);
++        if (!ids.empty()) prompts.push_back(std::move(ids));
++    }
++    if (prompts.empty()) { std::fprintf(stderr, "no prompts in %s\n", tokens_file.c_str()); return 1; }
++
++    const int n_layers = m.geo().n_layers, width = m.geo().n_embd;
++    const size_t n_floats = (size_t) n_layers * (size_t) width;
++    float* resid_dev = nullptr;
++    if (cudaMalloc(&resid_dev, n_floats * sizeof(float)) != cudaSuccess) {
++        std::fprintf(stderr, "cudaMalloc failed for probe sink\n"); return 1;
++    }
++    models::museglimmer::ProbeSink sink{resid_dev, width, n_layers, -1, nullptr, 1.f};
++    m.set_probe_sink(&sink);
++
++    std::ofstream of(out_file, std::ios::binary);
++    if (!of) { std::fprintf(stderr, "cannot open output: %s\n", out_file.c_str()); cudaFree(resid_dev); return 1; }
++    std::vector<float> host_buf(n_floats);
++    for (size_t pi = 0; pi < prompts.size(); ++pi) {
++        int32_t next_tok = -1;
++        model::DecodeRequest dr;
++        dr.tokens = prompts[pi].data();
++        dr.n_tokens = (int) prompts[pi].size();
++        dr.pos = 0;
++        dr.next_token = &next_tok;
++        if (const model::Result e = s.decode_window(dr); !e.ok()) {
++            std::fprintf(stderr, "prompt %zu failed: %s\n", pi, e.message.c_str()); cudaFree(resid_dev); return 1;
++        }
++        if (cudaMemcpy(host_buf.data(), resid_dev, n_floats * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
++            std::fprintf(stderr, "D2H copy failed at prompt %zu\n", pi); cudaFree(resid_dev); return 1;
++        }
++        of.write(reinterpret_cast<const char*>(host_buf.data()), (std::streamsize) (n_floats * sizeof(float)));
++        std::printf("prompt %zu: len=%zu next_tok=%d\n", pi, prompts[pi].size(), next_tok);
++    }
++    m.set_probe_sink(nullptr);
++    cudaFree(resid_dev);
++    std::printf("ok: wrote %zu x %d x %d FP32 residual states to %s\n", prompts.size(), n_layers, width, out_file.c_str());
++    return 0;
++}

@@ -23,6 +23,7 @@ glimmer-probe = "glimmer_lens.probe:main"
 glimmer-rewire = "glimmer_lens.rewire:main"
 glimmer-bench = "glimmer_lens.bench:main"
 glimmer-ui = "glimmer_lens.ui_server:main"
+glimmer-rrsi = "glimmer_lens.rrsi:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

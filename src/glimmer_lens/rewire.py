@@ -27,12 +27,125 @@ from glimmer_lens.audit import read_mgst
 
 MGST_MAGIC = b"MGST"
 K_MAX_PROJ = 8
+K_MAX_LOREFT_RANK = 4
+
+PHASE_PREFILL = 1
+PHASE_DECODE = 2
+PHASE_ALL = 3
 
 FLAG_ATTN_PROJ = 1 << 0
 FLAG_MLP_PROJ = 1 << 1
 FLAG_ATTN_ADD = 1 << 2
 FLAG_MLP_ADD = 1 << 3
 FLAG_MLP_NEURONS = 1 << 4
+FLAG_HEAD_GAINS = 1 << 5
+FLAG_ATTN_COND = 1 << 6
+FLAG_MLP_COND = 1 << 7
+FLAG_NEURON_COND = 1 << 8
+FLAG_ATTN_LOREFT = 1 << 9
+FLAG_MLP_LOREFT = 1 << 10
+
+
+def alphaedit_null_space_basis(
+    preserve_acts: np.ndarray,
+    *,
+    energy_threshold: float = 0.95,
+    max_rank: int = 128,
+) -> np.ndarray:
+    """Compute orthonormal basis U_keep [width, r] spanning preserved capabilities (AlphaEdit, arXiv:2410.02355).
+
+    Args:
+        preserve_acts: FP32/FP64 matrix [N, width] of golden-truth / core-reasoning activations.
+    Returns:
+        U_keep [width, r] FP64 matrix with orthonormal columns (U_keep.T @ U_keep = I).
+    """
+    X = np.asarray(preserve_acts, dtype=np.float64)
+    if X.ndim != 2 or X.shape[0] == 0:
+        raise ValueError(f"Expected 2D non-empty [N, width] activations, got {X.shape}")
+    # SVD on centered or raw second-moment activations (preserve exact span of keys)
+    _, s, vt = np.linalg.svd(X, full_matrices=False)
+    e = s * s
+    tot = float(np.sum(e))
+    if tot <= 1e-18:
+        return np.zeros((X.shape[1], 0), dtype=np.float64)
+    cum = np.cumsum(e) / tot
+    r = int(np.searchsorted(cum, energy_threshold) + 1)
+    r = max(1, min(r, max_rank, vt.shape[0]))
+    return vt[:r].T.copy()
+
+
+def alphaedit_project(delta: np.ndarray, U_keep: np.ndarray | None) -> np.ndarray:
+    """Project a vector [width] or row-matrix [k, width] into the null space (I - U_keep U_keep^T)."""
+    arr = np.asarray(delta, dtype=np.float64)
+    if U_keep is None or U_keep.size == 0:
+        return arr.astype(np.float32)
+    U = np.asarray(U_keep, dtype=np.float64)
+    if arr.ndim == 1:
+        proj = arr - U @ (U.T @ arr)
+    elif arr.ndim == 2:
+        proj = arr - (arr @ U) @ U.T
+    else:
+        raise ValueError(f"Expected 1D or 2D delta, got shape {arr.shape}")
+    return proj.astype(np.float32)
+
+
+def fit_loreft_rank_r(
+    corrupt_h: np.ndarray,
+    clean_h: np.ndarray,
+    *,
+    rank: int = 4,
+    ridge: float = 1e-2,
+    U_keep: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Closed-form ridge-regularized LoReFT (arXiv:2404.03592) solver in pure NumPy.
+
+    Finds orthonormal rows R [r, width], linear map W [r, width], and bias b [r] such that:
+        Phi(h) = h + R^T (W h + b - R h)
+    maps corrupt_h -> clean_h inside the top-r causal difference subspace, optionally projected
+    into AlphaEdit's null space (I - U_keep U_keep^T) so preserved capabilities stay invariant.
+    """
+    H_c = np.asarray(corrupt_h, dtype=np.float64)
+    H_t = np.asarray(clean_h, dtype=np.float64)
+    if H_c.ndim != 2 or H_c.shape != H_t.shape:
+        raise ValueError(f"Expected matching [N, width] arrays, got {H_c.shape} vs {H_t.shape}")
+    n, width = H_c.shape
+    r = max(1, min(int(rank), K_MAX_LOREFT_RANK, n, width))
+
+    diff = H_t - H_c
+    if U_keep is not None and U_keep.size > 0:
+        diff = diff - (diff @ U_keep) @ U_keep.T
+    _, s, vt = np.linalg.svd(diff, full_matrices=False)
+    if s.size == 0 or s[0] <= 1e-12:
+        return np.zeros((0, width), dtype=np.float32), np.zeros((0, width), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+    eff_r = int(np.sum(s > 1e-6 * s[0]))
+    r = max(1, min(r, eff_r))
+    R = vt[:r].copy()  # [r, width] orthonormal rows
+    if U_keep is not None and U_keep.size > 0:
+        # Re-orthonormalize strictly inside null space (drop any vector collapsing below 1e-6 norm)
+        clean_rows: list[np.ndarray] = []
+        for row in R:
+            v = row - U_keep @ (U_keep.T @ row)
+            for q in clean_rows:
+                v = v - float(np.dot(v, q)) * q
+            nrm = float(np.linalg.norm(v))
+            if nrm > 1e-6:
+                clean_rows.append(v / nrm)
+        if not clean_rows:
+            return np.zeros((0, width), dtype=np.float32), np.zeros((0, width), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+        R = np.stack(clean_rows, axis=0)
+
+    # Target subspace coordinates Y = H_t @ R^T  [N, r]; predict Y ~= H_c @ W^T + b
+    Y = H_t @ R.T
+    mu_x = H_c.mean(axis=0, keepdims=True)
+    mu_y = Y.mean(axis=0, keepdims=True)
+    Xc = H_c - mu_x
+    Yc = Y - mu_y
+    # Dual ridge solution: W^T = Xc^T (Xc Xc^T + ridge * I)^{-1} Yc (fast when N << width!)
+    gram = Xc @ Xc.T + float(ridge) * np.eye(n, dtype=np.float64)
+    W_T = Xc.T @ np.linalg.solve(gram, Yc)  # [width, r]
+    W = W_T.T  # [r, width]
+    b = (mu_y - mu_x @ W_T).reshape(-1)
+    return R.astype(np.float32), W.astype(np.float32), b.astype(np.float32)
 
 
 def orthogonalize_projections(
@@ -180,8 +293,157 @@ def write_mgst_v2(
     }
 
 
+def write_mgst_v3(
+    out_path: Path,
+    *,
+    n_layers: int,
+    width: int,
+    attn_proj: list[tuple[list[np.ndarray], list[float]]] | None = None,
+    mlp_proj: list[tuple[list[np.ndarray], list[float]]] | None = None,
+    attn_add: list[tuple[np.ndarray | None, float]] | None = None,
+    mlp_add: list[tuple[np.ndarray | None, float]] | None = None,
+    mlp_neurons: list[list[tuple[int, float]]] | None = None,
+    head_gains: list[list[tuple[int, float]]] | None = None,
+    attn_cond: list[dict[str, Any] | None] | None = None,
+    mlp_cond: list[dict[str, Any] | None] | None = None,
+    neuron_cond: list[dict[str, Any] | None] | None = None,
+    attn_loreft: list[dict[str, Any] | None] | None = None,
+    mlp_loreft: list[dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
+    """Write MGST v3 binary file (full superset of v2 + head gains + CAST phase/cond gating + rank-4 LoReFT)."""
+    flags = 0
+    if attn_proj is not None:
+        flags |= FLAG_ATTN_PROJ
+    if mlp_proj is not None:
+        flags |= FLAG_MLP_PROJ
+    if attn_add is not None:
+        flags |= FLAG_ATTN_ADD
+    if mlp_add is not None:
+        flags |= FLAG_MLP_ADD
+    if mlp_neurons is not None:
+        flags |= FLAG_MLP_NEURONS
+    if head_gains is not None:
+        flags |= FLAG_HEAD_GAINS
+    if attn_cond is not None:
+        flags |= FLAG_ATTN_COND
+    if mlp_cond is not None:
+        flags |= FLAG_MLP_COND
+    if neuron_cond is not None:
+        flags |= FLAG_NEURON_COND
+    if attn_loreft is not None:
+        flags |= FLAG_ATTN_LOREFT
+    if mlp_loreft is not None:
+        flags |= FLAG_MLP_LOREFT
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    counts = {"proj": 0, "add": 0, "neurons": 0, "heads": 0, "cond": 0, "loreft": 0}
+
+    def _unit(v: np.ndarray) -> np.ndarray:
+        a = np.asarray(v, dtype=np.float64).reshape(-1)
+        if a.shape[0] != width:
+            raise ValueError(f"Vector width {a.shape[0]} != {width}")
+        n = float(np.linalg.norm(a))
+        return (a / n).astype("<f4") if n > 1e-8 else np.zeros(width, dtype="<f4")
+
+    with out_path.open("wb") as f:
+        f.write(MGST_MAGIC)
+        f.write(struct.pack("<IIII", 3, n_layers, width, flags))
+        for l in range(n_layers):
+            if flags & FLAG_ATTN_PROJ:
+                vecs, scs = orthogonalize_projections(*attn_proj[l]) if attn_proj and attn_proj[l] else ([], [])
+                f.write(struct.pack("<I", len(vecs)))
+                if vecs:
+                    f.write(np.asarray(scs, dtype="<f4").tobytes())
+                    for v in vecs:
+                        f.write(np.asarray(v, dtype="<f4").tobytes())
+                    counts["proj"] += len(vecs)
+            if flags & FLAG_MLP_PROJ:
+                vecs, scs = orthogonalize_projections(*mlp_proj[l]) if mlp_proj and mlp_proj[l] else ([], [])
+                f.write(struct.pack("<I", len(vecs)))
+                if vecs:
+                    f.write(np.asarray(scs, dtype="<f4").tobytes())
+                    for v in vecs:
+                        f.write(np.asarray(v, dtype="<f4").tobytes())
+                    counts["proj"] += len(vecs)
+            if flags & FLAG_ATTN_ADD:
+                v, sc = attn_add[l] if attn_add and attn_add[l] else (None, 0.0)
+                if v is None or abs(float(sc)) < 1e-9:
+                    f.write(struct.pack("<f", 0.0))
+                else:
+                    f.write(struct.pack("<f", float(sc)))
+                    f.write(np.asarray(v, dtype="<f4").tobytes())
+                    counts["add"] += 1
+            if flags & FLAG_MLP_ADD:
+                v, sc = mlp_add[l] if mlp_add and mlp_add[l] else (None, 0.0)
+                if v is None or abs(float(sc)) < 1e-9:
+                    f.write(struct.pack("<f", 0.0))
+                else:
+                    f.write(struct.pack("<f", float(sc)))
+                    f.write(np.asarray(v, dtype="<f4").tobytes())
+                    counts["add"] += 1
+            if flags & FLAG_MLP_NEURONS:
+                edits = mlp_neurons[l] if mlp_neurons and mlp_neurons[l] else []
+                f.write(struct.pack("<I", len(edits)))
+                for idx, g in edits:
+                    f.write(struct.pack("<If", int(idx), float(g)))
+                counts["neurons"] += len(edits)
+            if flags & FLAG_HEAD_GAINS:
+                hedits = head_gains[l] if head_gains and head_gains[l] else []
+                f.write(struct.pack("<I", len(hedits)))
+                for hi, hg in hedits:
+                    f.write(struct.pack("<If", int(hi), float(hg)))
+                counts["heads"] += len(hedits)
+            for flag_bit, cond_arr in ((FLAG_ATTN_COND, attn_cond), (FLAG_MLP_COND, mlp_cond)):
+                if flags & flag_bit:
+                    c = cond_arr[l] if cond_arr and cond_arr[l] else None
+                    pm = int(c.get("phase_mask", PHASE_ALL)) if c else PHASE_ALL
+                    cm = int(c.get("cond_slot_mask", 0)) if c else 0
+                    tau = float(c.get("tau", 0.0)) if c else 0.0
+                    beta = float(c.get("beta", 0.0)) if (c and c.get("vec") is not None) else 0.0
+                    f.write(struct.pack("<IIff", pm, cm, tau, beta))
+                    if beta > 0.0:
+                        f.write(_unit(c["vec"]).tobytes())
+                        counts["cond"] += 1
+            if flags & FLAG_NEURON_COND:
+                c = neuron_cond[l] if neuron_cond and neuron_cond[l] else None
+                pm = int(c.get("phase_mask", PHASE_ALL)) if c else PHASE_ALL
+                tau = float(c.get("tau", 0.0)) if c else 0.0
+                beta = float(c.get("beta", 0.0)) if (c and c.get("vec") is not None) else 0.0
+                f.write(struct.pack("<Iff", pm, tau, beta))
+                if beta > 0.0:
+                    f.write(_unit(c["vec"]).tobytes())
+                    counts["cond"] += 1
+            for flag_bit, lr_arr in ((FLAG_ATTN_LOREFT, attn_loreft), (FLAG_MLP_LOREFT, mlp_loreft)):
+                if flags & flag_bit:
+                    lr = lr_arr[l] if lr_arr and lr_arr[l] else None
+                    if not lr or int(lr.get("rank", 0)) <= 0 or abs(float(lr.get("scale", 0.0))) < 1e-9:
+                        f.write(struct.pack("<If", 0, 0.0))
+                    else:
+                        rk = int(lr["rank"])
+                        if rk > K_MAX_LOREFT_RANK:
+                            raise ValueError(f"LoReFT rank {rk} > {K_MAX_LOREFT_RANK}")
+                        sc = float(lr["scale"])
+                        b = np.asarray(lr["b"], dtype="<f4").reshape(rk)
+                        R = np.asarray(lr["R"], dtype="<f4").reshape(rk, width)
+                        W = np.asarray(lr["W"], dtype="<f4").reshape(rk, width)
+                        f.write(struct.pack("<If", rk, sc))
+                        f.write(b.tobytes())
+                        f.write(R.tobytes())
+                        f.write(W.tobytes())
+                        counts["loreft"] += 1
+    return {
+        "version": 3,
+        "path": str(out_path),
+        "n_layers": n_layers,
+        "width": width,
+        "flags": flags,
+        "bytes": out_path.stat().st_size,
+        **counts,
+    }
+
+
 def read_mgst_any(path: Path) -> dict[str, Any]:
-    """Read either MGST v1 or MGST v2 into a normalized dictionary."""
+    """Read MGST v1, v2, or v3 into a normalized dictionary."""
     with path.open("rb") as f:
         magic = f.read(4)
         if magic != MGST_MAGIC:
@@ -189,7 +451,7 @@ def read_mgst_any(path: Path) -> dict[str, Any]:
         ver, n_layers, width, flags = struct.unpack("<IIII", f.read(16))
         if ver == 1:
             return read_mgst(path)
-        if ver != 2:
+        if ver not in (2, 3):
             raise ValueError(f"Unsupported MGST version: {ver}")
 
         layers: list[dict[str, Any]] = []
@@ -221,8 +483,36 @@ def read_mgst_any(path: Path) -> dict[str, Any]:
                 (cnt,) = struct.unpack("<I", f.read(4))
                 edits = [struct.unpack("<If", f.read(8)) for _ in range(cnt)]
                 entry["mlp_neurons"] = [(int(i), float(g)) for i, g in edits]
+            if ver >= 3:
+                if flags & FLAG_HEAD_GAINS:
+                    (hcnt,) = struct.unpack("<I", f.read(4))
+                    hedits = [struct.unpack("<If", f.read(8)) for _ in range(hcnt)]
+                    entry["head_gains"] = [(int(i), float(g)) for i, g in hedits]
+                for flag_bit, key in ((FLAG_ATTN_COND, "attn_cond"), (FLAG_MLP_COND, "mlp_cond")):
+                    if flags & flag_bit:
+                        pm, cm, tau, beta = struct.unpack("<IIff", f.read(16))
+                        rec: dict[str, Any] = {"phase_mask": pm, "cond_slot_mask": cm, "tau": float(tau), "beta": float(beta)}
+                        if beta > 0.0:
+                            rec["vec"] = np.frombuffer(f.read(width * 4), dtype=np.float32).copy()
+                        entry[key] = rec
+                if flags & FLAG_NEURON_COND:
+                    pm, tau, beta = struct.unpack("<Iff", f.read(12))
+                    rec = {"phase_mask": pm, "tau": float(tau), "beta": float(beta)}
+                    if beta > 0.0:
+                        rec["vec"] = np.frombuffer(f.read(width * 4), dtype=np.float32).copy()
+                    entry["neuron_cond"] = rec
+                for flag_bit, key in ((FLAG_ATTN_LOREFT, "attn_loreft"), (FLAG_MLP_LOREFT, "mlp_loreft")):
+                    if flags & flag_bit:
+                        rk, sc = struct.unpack("<If", f.read(8))
+                        if rk > 0:
+                            b = np.frombuffer(f.read(rk * 4), dtype=np.float32).copy()
+                            R = np.frombuffer(f.read(rk * width * 4), dtype=np.float32).reshape(rk, width).copy()
+                            W = np.frombuffer(f.read(rk * width * 4), dtype=np.float32).reshape(rk, width).copy()
+                            entry[key] = {"rank": int(rk), "scale": float(sc), "b": b, "R": R, "W": W}
+                        else:
+                            entry[key] = None
             layers.append(entry)
-    return {"version": 2, "n_layers": n_layers, "width": width, "flags": flags, "layers": layers}
+    return {"version": ver, "n_layers": n_layers, "width": width, "flags": flags, "layers": layers}
 
 
 def extract_caa_directions(

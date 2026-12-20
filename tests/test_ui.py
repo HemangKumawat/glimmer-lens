@@ -143,7 +143,7 @@ def test_microscope_state_and_http_api(tmp_path: Path) -> None:
     assert res["ok"] is True
     assert active_mgst.exists()
     mg = read_mgst_any(active_mgst)
-    assert mg["version"] == 2
+    assert mg["version"] == 3
     # Both watched neurons emitted (one at 0.4, one at 1.0 for live telemetry)
     assert dict(mg["layers"][1]["mlp_neurons"])[5] == 0.4000000059604645 or abs(dict(mg["layers"][1]["mlp_neurons"])[5] - 0.4) < 1e-5
     assert abs(dict(mg["layers"][2]["mlp_neurons"])[7] - 1.0) < 1e-5

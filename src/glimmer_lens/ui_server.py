@@ -31,7 +31,12 @@ from typing import Any
 
 import numpy as np
 
-from glimmer_lens.rewire import read_mgst_any, write_mgst_v2
+from glimmer_lens.rewire import (
+    PHASE_ALL,
+    PHASE_DECODE,
+    read_mgst_any,
+    write_mgst_v3,
+)
 
 MGTL_MAGIC = b"MGTL"
 MGTL_HEADER = struct.Struct("<4sIQqIIiIqQQ")  # 64 bytes
@@ -193,11 +198,16 @@ class MicroscopeState:
         self.refusal_scale: float = 0.85
         self.caa_scales: dict[str, float] = {k: 0.0 for k in self.caa_vectors}
         self.neuron_gains: dict[str, float] = {n["id"]: 1.0 for n in self.neurons}
+        self.head_gains: dict[str, float] = {}
+        self.neuron_phase_mask: int = PHASE_ALL
+        self.neuron_cond_cfg: dict[str, Any] | None = None
         self.best_preset: dict[str, Any] = {
             "label": "Verified Smartest (Refusal 0.85, Stock Neurons)",
             "refusal_scale": 0.85,
             "caa_scales": {},
             "neuron_gains": {},
+            "head_gains": {},
+            "neuron_phase_mask": PHASE_ALL,
         }
         self.changelog: list[dict[str, Any]] = []
         self.warnings: list[str] = []
@@ -270,12 +280,15 @@ class MicroscopeState:
             return
         try:
             m = read_mgst_any(self.active_mgst)
-            if m["version"] == 2:
+            if m["version"] in (2, 3):
                 for l, ld in enumerate(m["layers"]):
                     for idx, g in ld.get("mlp_neurons", []):
                         nid = f"L{l}:N{idx}"
                         if nid in self.neuron_gains:
                             self.neuron_gains[nid] = round(float(g), 3)
+                    for hi, hg in ld.get("head_gains", []):
+                        if abs(float(hg) - 1.0) > 1e-3:
+                            self.head_gains[f"L{l}:H{hi}"] = round(float(hg), 3)
         except Exception as exc:
             msg = f"Failed reading active MGST {self.active_mgst}: {exc}"
             self.warnings.append(msg)
@@ -303,6 +316,8 @@ class MicroscopeState:
         refusal_scale: float | None = None,
         caa_scales: dict[str, float] | None = None,
         neuron_gains: dict[str, float] | None = None,
+        head_gains: dict[str, float] | None = None,
+        neuron_phase_mask: int | None = None,
         actor: str = "manual",
         note: str = "",
     ) -> dict[str, Any]:
@@ -317,6 +332,15 @@ class MicroscopeState:
                 for nid, g in neuron_gains.items():
                     if nid in self.neuron_gains:
                         self.neuron_gains[nid] = round(float(np.clip(g, 0.0, 2.0)), 3)
+            if head_gains is not None:
+                for hid, hg in head_gains.items():
+                    val = round(float(np.clip(hg, 0.0, 2.0)), 3)
+                    if abs(val - 1.0) <= 1e-3:
+                        self.head_gains.pop(hid, None)
+                    else:
+                        self.head_gains[hid] = val
+            if neuron_phase_mask is not None:
+                self.neuron_phase_mask = int(neuron_phase_mask) & PHASE_ALL or PHASE_ALL
 
             L, E = self.n_layers, self.width
             ap_vecs: list[list[np.ndarray]] = [[] for _ in range(L)]
@@ -325,6 +349,7 @@ class MicroscopeState:
             mp_scs: list[list[float]] = [[] for _ in range(L)]
             ma_vecs: list[np.ndarray | None] = [None for _ in range(L)]
             ne_list: list[list[tuple[int, float]]] = [[] for _ in range(L)]
+            hg_list: list[list[tuple[int, float]]] = [[] for _ in range(L)]
 
             if self.base_refusal is not None and abs(self.refusal_scale) > 1e-6:
                 for l, ld in enumerate(self.base_refusal["layers"]):
@@ -356,8 +381,18 @@ class MicroscopeState:
             for n in self.neurons:
                 ne_list[n["layer"]].append((n["neuron"], self.neuron_gains[n["id"]]))
 
+            for hid, hg in self.head_gains.items():
+                parts = hid.split(":")
+                if len(parts) == 2 and parts[0].startswith("L") and parts[1].startswith("H"):
+                    li = int(parts[0][1:])
+                    hi = int(parts[1][1:])
+                    if 0 <= li < L and hi >= 0:
+                        hg_list[li].append((hi, hg))
+
+            neur_cond = [{"phase_mask": self.neuron_phase_mask, "tau": 0.0, "beta": 0.0, "vec": None} for _ in range(L)]
+
             tmp_path = self.active_mgst.with_suffix(".mgst.tmp")
-            summary = write_mgst_v2(
+            summary = write_mgst_v3(
                 tmp_path,
                 n_layers=L,
                 width=E,
@@ -365,6 +400,8 @@ class MicroscopeState:
                 mlp_proj=list(zip(mp_vecs, mp_scs)),
                 mlp_add=[(v, 1.0 if v is not None else 0.0) for v in ma_vecs],
                 mlp_neurons=ne_list,
+                head_gains=hg_list,
+                neuron_cond=neur_cond,
             )
             os.replace(tmp_path, self.active_mgst)
 
@@ -372,10 +409,12 @@ class MicroscopeState:
             event = {
                 "ts": time.strftime("%H:%M:%S"),
                 "actor": actor,
-                "note": note or f"Refusal {self.refusal_scale:.2f} · {len(edited)} neuron edit(s)",
+                "note": note or f"Refusal {self.refusal_scale:.2f} · {len(edited)} neuron · {len(self.head_gains)} head edit(s)",
                 "refusal_scale": self.refusal_scale,
                 "caa_scales": dict(self.caa_scales),
                 "edited_neurons": edited,
+                "head_gains": dict(self.head_gains),
+                "neuron_phase_mask": self.neuron_phase_mask,
             }
             self.changelog.insert(0, event)
             self.changelog = self.changelog[:30]
@@ -397,6 +436,8 @@ class MicroscopeState:
                 ],
                 "caa_scales": dict(self.caa_scales),
                 "neuron_gains": dict(self.neuron_gains),
+                "head_gains": dict(self.head_gains),
+                "neuron_phase_mask": self.neuron_phase_mask,
                 "best_preset": self.best_preset,
             },
             "bench_history": self.load_bench_history(),
@@ -490,6 +531,8 @@ def make_handler(state: MicroscopeState, html_bytes: bytes):
                         refusal_scale=req.get("refusal_scale"),
                         caa_scales=req.get("caa_scales"),
                         neuron_gains=req.get("neuron_gains"),
+                        head_gains=req.get("head_gains"),
+                        neuron_phase_mask=req.get("neuron_phase_mask"),
                         actor=str(req.get("actor", "you")),
                         note=str(req.get("note", "")),
                     )
@@ -504,10 +547,14 @@ def make_handler(state: MicroscopeState, html_bytes: bytes):
                 reset_gains.update(best.get("neuron_gains") or {})
                 reset_caa = {k: 0.0 for k in state.caa_scales}
                 reset_caa.update(best.get("caa_scales") or {})
+                reset_heads = {k: 1.0 for k in state.head_gains}
+                reset_heads.update(best.get("head_gains") or {})
                 res = state.apply_rewire(
                     refusal_scale=float(best.get("refusal_scale", 0.85)),
                     caa_scales=reset_caa,
                     neuron_gains=reset_gains,
+                    head_gains=reset_heads,
+                    neuron_phase_mask=int(best.get("neuron_phase_mask", PHASE_ALL)),
                     actor="safe-lock",
                     note=f"Restored {best.get('label', 'Verified Smartest')}",
                 )
