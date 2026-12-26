@@ -122,6 +122,21 @@ def test_microscope_state_and_http_api(tmp_path: Path) -> None:
     active_mgst = tmp_path / "active.mgst"
     telem_p = tmp_path / "telem.bin"
     bench_p = tmp_path / "bench.json"
+    preset_dir = tmp_path / "presets"
+    preset_dir.mkdir()
+    write_mgst(preset_dir / "cand_demo.mgst", vec, vec, strength=0.75)
+    frontier_p = tmp_path / "frontier_report.json"
+    frontier_p.write_text(json.dumps({
+        "ts": "2026-12-26T00:00:00Z",
+        "cast_domain_gate": True,
+        "selected_winner": "cand2_cast_alphaedit_caa",
+        "baseline_dev": {"passed": 26, "total": 40},
+        "baseline_held": {"passed": 29, "total": 40},
+        "winner_held": {"passed": 29, "total": 40},
+        "statistical_gate": {"promote": False, "forward_kl": 0.0064, "held_token_perm": {"mean_diff": -66.3, "p_two_sided": 0.059}},
+        "sealed_ood_certification": {"ood_token_perm": {"mean_diff": -42.3, "p_two_sided": 0.034}},
+        "dev_candidates": [{"name": "cand2_cast_alphaedit_caa", "dev": {"passed": 28, "total": 40}, "mdl": {"total_bits": 1191.4}, "kl": {"forward_kl": 0.0064}, "cast_live_kl": {"stem_to_arc_ratio": 4.25}}],
+    }), encoding="utf-8")
 
     state = MicroscopeState(
         atlas_path=atlas_p,
@@ -133,6 +148,8 @@ def test_microscope_state_and_http_api(tmp_path: Path) -> None:
         api_key="",
         caa_dir=None,
         bench_log_path=bench_p,
+        preset_dir=preset_dir,
+        frontier_report_path=frontier_p,
     )
     # Protected L51 neuron must be excluded
     assert len(state.neurons) == 2
@@ -158,11 +175,43 @@ def test_microscope_state_and_http_api(tmp_path: Path) -> None:
         base = f"http://127.0.0.1:{port}"
         with urllib.request.urlopen(f"{base}/") as r:
             assert r.status == 200
-            assert b"Glimmer Microscope" in r.read()
+            body = r.read()
+            assert b"Glimmer Microscope" in body
+            assert b"MGST v3 Circuit" in body
         with urllib.request.urlopen(f"{base}/api/atlas") as r:
             snap = json.loads(r.read().decode("utf-8"))
             assert len(snap["neurons"]) == 2
             assert abs(snap["state"]["neuron_gains"]["L1:N5"] - 0.4) < 1e-6
+            assert snap["mgst_v3"]["present"] is True
+            assert snap["mgst_v3"]["version"] == 3
+            assert snap["mgst_v3"]["edited_neurons"] == 1
+            assert len(snap["presets"]) == 1
+            assert snap["frontier_summary"]["selected_winner"] == "cand2_cast_alphaedit_caa"
+
+        # Adversarial check: path traversal in /api/load-preset MUST be rejected (HTTP 400)
+        bad_req = urllib.request.Request(
+            f"{base}/api/load-preset",
+            data=json.dumps({"name": "../base.mgst"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(bad_req)
+            raise AssertionError("Expected HTTP 400 on path traversal preset name")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+
+        # Valid 1-click preset swap
+        good_req = urllib.request.Request(
+            f"{base}/api/load-preset",
+            data=json.dumps({"name": "cand_demo.mgst"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(good_req) as r:
+            out_p = json.loads(r.read().decode("utf-8"))
+            assert out_p["ok"] is True
+            assert out_p["mgst_v3"]["present"] is True
 
         req = urllib.request.Request(
             f"{base}/api/restore-best",

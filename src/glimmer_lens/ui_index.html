@@ -361,6 +361,39 @@
         <p class="conseq">0.00 = stock Meta, 0.85 = verified sweet spot (4/4 logic, 0/3 refusals), 1.00 degrades logic.</p>
       </div>
       <div id="caa-sliders"></div>
+      <div class="slider-group">
+        <div class="slider-head">
+          <span>Neuron Phase Mask (MGST v3)</span>
+          <span class="slider-val" id="phase-mask-val">All Phases</span>
+        </div>
+        <div class="quick-gains" id="phase-pills" role="group" aria-label="Neuron edit phase mask">
+          <button type="button" class="qbtn phase-btn" data-phase="3" aria-pressed="true">All Phases</button>
+          <button type="button" class="qbtn phase-btn" data-phase="2" aria-pressed="false">Decode Only</button>
+          <button type="button" class="qbtn phase-btn" data-phase="1" aria-pressed="false">Prefill Only</button>
+        </div>
+        <p class="conseq">Decode-only preserves prompt comprehension while damping generation-time overthinking.</p>
+      </div>
+    </div>
+
+    <div class="card" id="mgst-v3-card">
+      <div class="card-head">
+        <div>
+          <h2>MGST v3 Circuit, CAST &amp; MDL</h2>
+          <div class="card-note" id="mgst-v3-meta">Live active.mgst header, SHA-256, CAST gates &amp; LoReFT hooks</div>
+        </div>
+      </div>
+      <div class="pills" id="mgst-v3-tags"></div>
+      <div class="bench-grid" id="mgst-v3-stats">
+        <div class="bstat"><div class="bstat-k">MGST / SHA-256</div><div class="bstat-v" id="mv3-sha" style="font-size:15px">--</div></div>
+        <div class="bstat"><div class="bstat-k">MDL Complexity</div><div class="bstat-v" id="mv3-mdl" style="font-size:15px">--</div></div>
+        <div class="bstat"><div class="bstat-k">CAST Gate Layers</div><div class="bstat-v" id="mv3-cast" style="font-size:15px">0</div></div>
+        <div class="bstat"><div class="bstat-k">LoReFT Layers</div><div class="bstat-v" id="mv3-loreft" style="font-size:15px">0</div></div>
+      </div>
+      <div class="bench-runs" id="mv3-details"></div>
+      <div id="preset-wrap" hidden>
+        <div class="pane-label" style="margin-top:12px">1-Click Verified MGST Presets (&lt;0.2 ms swap)</div>
+        <div class="pills" id="preset-list"></div>
+      </div>
     </div>
 
     <div class="card">
@@ -377,6 +410,10 @@
         <div class="bstat"><div class="bstat-k">Non-Refusal</div><div class="bstat-v" id="b-nonref">-- / 4</div></div>
       </div>
       <div class="bench-runs" id="bench-runs"></div>
+      <div id="frontier-wrap" hidden>
+        <div class="pane-label" style="margin-top:14px">100-Item Frontier RRSI + CAST Audit</div>
+        <div class="bench-runs" id="frontier-runs"></div>
+      </div>
       <div class="pane-label" style="margin-top:14px">Live Rewiring Activity Feed</div>
       <div class="log-list" id="changelog"></div>
     </div>
@@ -516,6 +553,81 @@
     if (!el) return;
     el.textContent = g === 0 ? "MUTED" : `${g.toFixed(2)}×`;
     el.className = "ntile-gain " + (g === 0 ? "muted" : (Math.abs(g - 1) > 0.01 ? "edited" : ""));
+  }
+
+  function renderMgstV3(v3, presets) {
+    if (!v3 || !v3.present) return;
+    $("mv3-sha").textContent = `v${v3.version || "?"} · ${v3.sha12 || "--"}`;
+    $("mv3-mdl").textContent = v3.mdl_bits != null ? `${Number(v3.mdl_bits).toFixed(1)} b` : "--";
+    const cl = v3.cast_layers || [];
+    const ll = v3.loreft_layers || [];
+    $("mv3-cast").textContent = cl.length ? `${cl.length} (L${cl.map(x => x.layer).join(",")})` : "Off";
+    $("mv3-loreft").textContent = ll.length ? `${ll.length} (r=${ll[0].rank})` : "Off";
+    $("mgst-v3-meta").textContent = `Flags ${v3.flags_hex || "--"} · ${v3.edited_neurons || 0} edited neuron(s) · ${((v3.bytes || 0) / 1024).toFixed(0)} KiB`;
+    $("mgst-v3-tags").innerHTML = (v3.tags || []).map(t => `<span class="meta-tag">${escHtml(t)}</span>`).join("");
+    const det = [];
+    for (const c of cl.slice(0, 4)) {
+      det.push(`<div class="brun"><span>CAST L${c.layer} (mask ${escHtml(c.slot_mask)})</span><span class="brun-score">τ=${c.tau} β=${c.beta}</span></div>`);
+    }
+    for (const l of ll.slice(0, 4)) {
+      det.push(`<div class="brun"><span>LoReFT L${l.layer} (rank ${l.rank})</span><span class="brun-score">scale ${l.scale}</span></div>`);
+    }
+    $("mv3-details").innerHTML = det.join("");
+
+    const pw = $("preset-wrap");
+    const pl = $("preset-list");
+    if (presets && presets.length) {
+      pw.hidden = false;
+      pl.innerHTML = "";
+      for (const pr of presets) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "pill";
+        b.textContent = pr.label;
+        b.onclick = async () => {
+          const r = await fetch("/api/load-preset", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: pr.name }),
+          });
+          const d = await r.json();
+          if (!r.ok) { showToast(`Error: ${d.error || r.status}`); return; }
+          if (d.mgst_v3) renderMgstV3(d.mgst_v3, atlas.presets);
+          if (d.event) { atlas.changelog.unshift(d.event); renderChangelog(atlas.changelog); }
+          showToast(`Loaded ${pr.label} (<0.2 ms GPU hot-reload)`);
+        };
+        pl.appendChild(b);
+      }
+    }
+  }
+
+  function renderFrontier(fr) {
+    const wrap = $("frontier-wrap");
+    const host = $("frontier-runs");
+    if (!fr) { wrap.hidden = true; return; }
+    wrap.hidden = false;
+    const rows = [
+      `<div class="brun ${fr.promote ? "best" : ""}"><span>Held-Out (40) · ${escHtml(fr.selected_winner || "winner")}</span><span class="brun-score">${escHtml(fr.win_held)} vs ${escHtml(fr.base_held)}</span></div>`,
+    ];
+    if (fr.held_tok_diff != null) {
+      rows.push(`<div class="brun"><span>Held-Out Token Delta (p=${Number(fr.held_tok_p).toFixed(3)})</span><span class="brun-score">${Number(fr.held_tok_diff).toFixed(1)} tok</span></div>`);
+    }
+    if (fr.ood_tok_diff != null) {
+      rows.push(`<div class="brun"><span>Sealed OOD Token Delta (p=${Number(fr.ood_tok_p).toFixed(3)})</span><span class="brun-score">${Number(fr.ood_tok_diff).toFixed(1)} tok</span></div>`);
+    }
+    for (const c of (fr.candidates || [])) {
+      const sa = c.stem_arc != null ? ` · ${c.stem_arc}x STEM/ARC` : "";
+      rows.push(`<div class="brun"><span>${escHtml(c.name)} (${Math.round(c.mdl_bits)}b${sa})</span><span class="brun-score">Dev ${escHtml(c.dev)}</span></div>`);
+    }
+    host.innerHTML = rows.join("");
+  }
+
+  function syncPhasePills(mask) {
+    const labels = { 3: "All Phases", 2: "Decode Only", 1: "Prefill Only" };
+    $("phase-mask-val").textContent = labels[mask] || `Mask ${mask}`;
+    document.querySelectorAll(".phase-btn").forEach(b => {
+      b.setAttribute("aria-pressed", String(Number(b.dataset.phase) === Number(mask)));
+    });
   }
 
   function renderBench(hist) {
@@ -704,9 +816,21 @@
     renderPills();
     renderGrid();
     renderCaaSliders();
+    renderMgstV3(atlas.mgst_v3, atlas.presets);
+    renderFrontier(atlas.frontier_summary);
+    syncPhasePills(atlas.state.neuron_phase_mask || 3);
     renderBench(atlas.bench_history);
     renderChangelog(atlas.changelog);
     if (atlas.neurons.length) selectNeuron(atlas.neurons[0].id);
+
+    document.querySelectorAll(".phase-btn").forEach(b => {
+      b.onclick = () => {
+        const pm = Number(b.dataset.phase);
+        atlas.state.neuron_phase_mask = pm;
+        syncPhasePills(pm);
+        pushRewire({ neuron_phase_mask: pm, note: `Neuron phase mask -> ${b.textContent}` });
+      };
+    });
 
     $("refusal-slider").oninput = e => { $("refusal-val").textContent = Number(e.target.value).toFixed(2); };
     $("refusal-slider").onchange = e => pushRewire({ refusal_scale: Number(e.target.value), note: `Refusal projection -> ${Number(e.target.value).toFixed(2)}` });
@@ -742,6 +866,8 @@
         $("refusal-val").textContent = Number(atlas.state.refusal_scale).toFixed(2);
         renderGrid();
         renderCaaSliders();
+        renderMgstV3(atlas.mgst_v3, atlas.presets);
+        syncPhasePills(atlas.state.neuron_phase_mask || 3);
         if (selectedId) selectNeuron(selectedId);
         renderChangelog(atlas.changelog);
         showToast("Restored verified smartest configuration (<0.2 ms)");

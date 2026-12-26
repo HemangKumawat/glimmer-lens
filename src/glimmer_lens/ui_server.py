@@ -18,11 +18,13 @@ Serves:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import sys
 import threading
@@ -32,7 +34,19 @@ from typing import Any
 import numpy as np
 
 from glimmer_lens.rewire import (
+    FLAG_ATTN_ADD,
+    FLAG_ATTN_COND,
+    FLAG_ATTN_LOREFT,
+    FLAG_ATTN_PROJ,
+    FLAG_HEAD_GAINS,
+    FLAG_MLP_ADD,
+    FLAG_MLP_COND,
+    FLAG_MLP_LOREFT,
+    FLAG_MLP_NEURONS,
+    FLAG_MLP_PROJ,
+    FLAG_NEURON_COND,
     PHASE_ALL,
+    compute_mgst_v3_mdl_bits,
     read_mgst_any,
     write_mgst_v3,
 )
@@ -171,6 +185,8 @@ class MicroscopeState:
         api_key: str,
         caa_dir: Path | None,
         bench_log_path: Path,
+        preset_dir: Path | None = None,
+        frontier_report_path: Path | None = None,
     ):
         self.lock = threading.Lock()
         self.atlas_path = atlas_path
@@ -182,6 +198,8 @@ class MicroscopeState:
         self.api_key = api_key
         self.caa_dir = caa_dir
         self.bench_log_path = bench_log_path
+        self.preset_dir = preset_dir
+        self.frontier_report_path = frontier_report_path
 
         self.atlas_raw = json.loads(atlas_path.read_text(encoding="utf-8"))
         self.n_layers = int(self.atlas_raw.get("n_layers", 52))
@@ -419,6 +437,135 @@ class MicroscopeState:
             self.changelog = self.changelog[:30]
             return {"ok": True, "mgst": summary, "event": event}
 
+    def inspect_active_mgst(self) -> dict[str, Any]:
+        """Inspect active.mgst live (version, flags, SHA-256, MDL bits, CAST gates, LoReFT layers)."""
+        if not self.active_mgst.exists():
+            return {"present": False}
+        try:
+            raw = self.active_mgst.read_bytes()
+            sha12 = hashlib.sha256(raw).hexdigest()[:12]
+            m = read_mgst_any(self.active_mgst)
+            flags = int(m.get("flags", 0))
+            tags: list[str] = []
+            if flags & (FLAG_ATTN_PROJ | FLAG_MLP_PROJ):
+                tags.append("PROJ")
+            if flags & (FLAG_ATTN_ADD | FLAG_MLP_ADD):
+                tags.append("CAA")
+            if flags & FLAG_MLP_NEURONS:
+                tags.append("NEURONS")
+            if flags & FLAG_HEAD_GAINS:
+                tags.append("HEADS")
+            if flags & (FLAG_ATTN_COND | FLAG_MLP_COND | FLAG_NEURON_COND):
+                tags.append("CAST")
+            if flags & (FLAG_ATTN_LOREFT | FLAG_MLP_LOREFT):
+                tags.append("LOREFT")
+            cast_layers: list[dict[str, Any]] = []
+            loreft_layers: list[dict[str, Any]] = []
+            edited_neurons = 0
+            for li, ld in enumerate(m.get("layers", [])):
+                edited_neurons += sum(1 for _, g in ld.get("mlp_neurons", []) if abs(float(g) - 1.0) > 1e-3)
+                mc = ld.get("mlp_cond")
+                if mc and float(mc.get("beta", 0.0)) > 0.0:
+                    cast_layers.append({
+                        "layer": li,
+                        "tau": round(float(mc.get("tau", 0.0)), 4),
+                        "beta": round(float(mc.get("beta", 0.0)), 2),
+                        "slot_mask": hex(int(mc.get("cond_slot_mask", 0))),
+                    })
+                lr = ld.get("mlp_loreft")
+                if lr and int(lr.get("rank", 0)) > 0 and abs(float(lr.get("scale", 0.0))) > 1e-6:
+                    loreft_layers.append({
+                        "layer": li,
+                        "rank": int(lr["rank"]),
+                        "scale": round(float(lr["scale"]), 3),
+                    })
+            mdl = compute_mgst_v3_mdl_bits(m, d_eff=24)
+            return {
+                "present": True,
+                "version": int(m.get("version", 0)),
+                "flags_hex": hex(flags),
+                "tags": tags,
+                "sha12": sha12,
+                "bytes": len(raw),
+                "edited_neurons": edited_neurons,
+                "cast_layers": cast_layers,
+                "loreft_layers": loreft_layers,
+                "mdl_bits": mdl["total_bits"],
+            }
+        except Exception as exc:
+            return {"present": True, "error": str(exc)}
+
+    def list_presets(self) -> list[dict[str, Any]]:
+        if not self.preset_dir or not self.preset_dir.is_dir():
+            return []
+        out: list[dict[str, Any]] = []
+        for p in sorted(self.preset_dir.glob("*.mgst")):
+            if p.is_file():
+                out.append({"name": p.name, "label": p.stem.replace("_", " "), "bytes": p.stat().st_size})
+        return out
+
+    def load_preset_file(self, name: str, *, actor: str = "you") -> dict[str, Any]:
+        if not self.preset_dir or not self.preset_dir.is_dir():
+            raise ValueError("Preset directory is not configured")
+        if Path(name).name != name or not name.endswith(".mgst"):
+            raise ValueError("Invalid preset filename")
+        src = (self.preset_dir / name).resolve()
+        if src.parent != self.preset_dir.resolve() or not src.is_file():
+            raise FileNotFoundError(f"Preset not found: {name}")
+        with self.lock:
+            tmp = self.active_mgst.with_suffix(".mgst.preset.tmp")
+            shutil.copy2(src, tmp)
+            os.utime(tmp, None)
+            os.replace(tmp, self.active_mgst)
+            self._sync_from_active_mgst()
+            summary = self.inspect_active_mgst()
+            event = {
+                "ts": time.strftime("%H:%M:%S"),
+                "actor": actor,
+                "note": f"Hot-swapped MGST preset {name} (v{summary.get('version', '?')}, {summary.get('flags_hex', '?')})",
+            }
+            self.changelog.insert(0, event)
+            self.changelog = self.changelog[:30]
+            return {"ok": True, "mgst_v3": summary, "event": event}
+
+    def load_frontier_summary(self) -> dict[str, Any] | None:
+        if not self.frontier_report_path or not self.frontier_report_path.is_file():
+            return None
+        try:
+            d = json.loads(self.frontier_report_path.read_text(encoding="utf-8"))
+            bd = d.get("baseline_dev") or {}
+            bh = d.get("baseline_held") or {}
+            wh = d.get("winner_held") or {}
+            gate = d.get("statistical_gate") or {}
+            ood = d.get("sealed_ood_certification") or {}
+            return {
+                "ts": d.get("ts", ""),
+                "cast_domain_gate": bool(d.get("cast_domain_gate", False)),
+                "selected_winner": d.get("selected_winner", ""),
+                "base_dev": f"{bd.get('passed', '--')}/{bd.get('total', 40)}",
+                "base_held": f"{bh.get('passed', '--')}/{bh.get('total', 40)}",
+                "win_held": f"{wh.get('passed', '--')}/{wh.get('total', 40)}",
+                "promote": bool(gate.get("promote", False)),
+                "forward_kl": gate.get("forward_kl"),
+                "held_tok_diff": (gate.get("held_token_perm") or {}).get("mean_diff"),
+                "held_tok_p": (gate.get("held_token_perm") or {}).get("p_two_sided"),
+                "ood_tok_diff": (ood.get("ood_token_perm") or {}).get("mean_diff"),
+                "ood_tok_p": (ood.get("ood_token_perm") or {}).get("p_two_sided"),
+                "candidates": [
+                    {
+                        "name": c["name"],
+                        "dev": f"{c['dev']['passed']}/{c['dev']['total']}",
+                        "mdl_bits": c["mdl"]["total_bits"],
+                        "kl_f": c["kl"]["forward_kl"],
+                        "stem_arc": (c.get("cast_live_kl") or {}).get("stem_to_arc_ratio"),
+                    }
+                    for c in d.get("dev_candidates", [])
+                ],
+            }
+        except Exception as exc:
+            print(f"[glimmer-ui] warning: failed reading frontier report: {exc}", file=sys.stderr, flush=True)
+            return None
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "pack": self.atlas_raw.get("pack", "Muse-Glimmer-1.5-30B-NVFP4.basalt"),
@@ -439,6 +586,9 @@ class MicroscopeState:
                 "neuron_phase_mask": self.neuron_phase_mask,
                 "best_preset": self.best_preset,
             },
+            "mgst_v3": self.inspect_active_mgst(),
+            "presets": self.list_presets(),
+            "frontier_summary": self.load_frontier_summary(),
             "bench_history": self.load_bench_history(),
             "changelog": self.changelog,
             "warnings": self.warnings[-10:],
@@ -540,6 +690,17 @@ def make_handler(state: MicroscopeState, html_bytes: bytes):
                     self._send_json(400, {"error": str(exc)})
                 return
 
+            if path == "/api/load-preset":
+                try:
+                    req = self._read_json()
+                    res = state.load_preset_file(str(req.get("name", "")), actor=str(req.get("actor", "you")))
+                    self._send_json(200, res)
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             if path == "/api/restore-best":
                 best = state.best_preset
                 reset_gains = {nid: 1.0 for nid in state.neuron_gains}
@@ -626,6 +787,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--basalt-port", type=int, default=8080)
     ap.add_argument("--api-key-file", type=Path, default=None)
     ap.add_argument("--caa-dir", type=Path, default=None)
+    ap.add_argument("--preset-dir", type=Path, default=None, help="Optional directory of verified MGST v3 presets for 1-click hot-swap")
+    ap.add_argument("--frontier-report", type=Path, default=None, help="Optional frontier_rrsi_report.json to display in the gate panel")
     ap.add_argument("--bench-log", type=Path, default=Path("/tmp/glimmer-bench-history.json"))
     ap.add_argument("--init-watch", action="store_true", help="Initialize active MGST v2 with all atlas neurons watched at 1.0x")
     args = ap.parse_args(argv)
@@ -644,6 +807,8 @@ def main(argv: list[str] | None = None) -> int:
         api_key=api_key,
         caa_dir=args.caa_dir,
         bench_log_path=args.bench_log,
+        preset_dir=args.preset_dir,
+        frontier_report_path=args.frontier_report,
     )
     if args.init_watch:
         state.apply_rewire(actor="init", note="Loaded 55+ monosemantic watchpoints (0.85 refusal, all neurons 1.0x)")
