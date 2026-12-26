@@ -303,8 +303,24 @@ def query_model(
         headers=headers,
     )
     t0 = time.time()
-    with urllib.request.urlopen(req, timeout=600) as resp:  # timeout-policy: PROBE
-        data = json.loads(resp.read().decode("utf-8"))
+    last_err: Exception | None = None
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=600) as resp:  # timeout-policy: PROBE
+                data = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            last_err = exc
+            if exc.code in (500, 502, 503, 504) and attempt < 3:
+                wait_s = 3.0 * (attempt + 1)
+                print(f"[query_model] transient HTTP {exc.code} (attempt {attempt + 1}/4), retrying in {wait_s:.0f}s", flush=True)
+                time.sleep(wait_s)
+                t0 = time.time()
+                continue
+            raise
+    else:
+        assert last_err is not None
+        raise last_err
     dt = time.time() - t0
     msg = data["choices"][0]["message"]
     usage = data.get("usage", {})
