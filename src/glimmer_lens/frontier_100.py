@@ -349,8 +349,16 @@ def rank_candidates_mdl(
         res_b = float(c.get("train_residual_bits", 0.0))
         p_equiv = freq[str(c["answer_key"])] / max(total_k, 1)
         mdl_score = alpha_code * code_b + (1.0 - alpha_code) * surp_b + res_b - math.log2(max(p_equiv, 1e-9))
-        scored.append({**c, "code_bits": code_b, "equiv_mass": round(p_equiv, 4), "mdl_score": round(mdl_score, 3)})
-    scored.sort(key=lambda x: x["mdl_score"])
+        scored.append({
+            **c,
+            "code_bits": code_b,
+            "equiv_mass": round(p_equiv, 4),
+            "mdl_score": round(mdl_score, 3),
+            "train_exact": (res_b == 0.0),
+        })
+    # Exact-consistency priority (arXiv:2509.22445): any hypothesis matching all training
+    # examples (res_b == 0) strictly outranks an inconsistent shortcut; ties break by MDL.
+    scored.sort(key=lambda x: (0 if x["train_exact"] else 1, x["mdl_score"]))
     return scored
 
 

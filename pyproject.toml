@@ -25,6 +25,7 @@ glimmer-bench = "glimmer_lens.bench:main"
 glimmer-ui = "glimmer_lens.ui_server:main"
 glimmer-rrsi = "glimmer_lens.rrsi:main"
 glimmer-frontier = "glimmer_lens.run_frontier_rrsi:main"
+glimmer-arc-mdl = "glimmer_lens.arc_program_mdl:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
