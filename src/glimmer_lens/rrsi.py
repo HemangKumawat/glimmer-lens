@@ -408,13 +408,15 @@ def fetch_next_token_top_logprobs(
     *,
     api_key: str = "",
     top_logprobs: int = 16,
+    max_tokens: int = 6,
+    require_nonempty: bool = False,
 ) -> dict[str, float]:
-    """Return {token: logprob} for the first generated token from Basalt /v1/chat/completions."""
+    """Return {token: logprob} for the first real generated token (content or reasoning_content decode step)."""
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.0,
-        "max_tokens": 1,
+        "max_tokens": max(1, int(max_tokens)),
         "reasoning_effort": "low",
         "logprobs": True,
         "top_logprobs": top_logprobs,
@@ -430,11 +432,17 @@ def fetch_next_token_top_logprobs(
     with urllib.request.urlopen(req, timeout=120) as resp:  # timeout-policy: PROBE
         data = json.loads(resp.read().decode("utf-8"))
     choice = data["choices"][0]
-    content_lp = (choice.get("logprobs") or {}).get("content") or []
-    if not content_lp:
+    lp_obj = choice.get("logprobs") or {}
+    seq_lp = lp_obj.get("content") or lp_obj.get("reasoning_content") or []
+    if not seq_lp:
+        if require_nonempty:
+            raise RuntimeError(f"Basalt returned empty logprobs (content & reasoning_content) for prompt: {prompt[:60]!r}")
         return {}
-    tops = content_lp[0].get("top_logprobs") or []
-    return {str(t["token"]): float(t["logprob"]) for t in tops}
+    tops = seq_lp[0].get("top_logprobs") or []
+    out = {str(t["token"]): float(t["logprob"]) for t in tops}
+    if require_nonempty and not out:
+        raise RuntimeError(f"Basalt returned empty top_logprobs for prompt: {prompt[:60]!r}")
+    return out
 
 
 def kl_from_top_logprobs(base_lp: dict[str, float], edit_lp: dict[str, float], floor_lp: float = -18.0) -> float:

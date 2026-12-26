@@ -26,6 +26,7 @@ import json
 import os
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -199,15 +200,71 @@ def harvest_residuals_probe(
         return cube.copy()
 
 
+def mgst_header_flags(path: Path) -> int:
+    with path.open("rb") as fh:
+        hdr = fh.read(20)
+    if len(hdr) < 20 or hdr[:4] != b"MGST":
+        raise ValueError(f"Invalid MGST header in {path}")
+    _, _ver, _nl, _w, flags = struct.unpack("<4sIIII", hdr)
+    return int(flags)
+
+
+def read_mgtl_mtime_ns(telem_path: Path | None) -> int | None:
+    if telem_path is None or not telem_path.exists():
+        return None
+    with telem_path.open("rb") as fh:
+        hdr = fh.read(48)
+    if len(hdr) < 48 or hdr[:4] != b"MGTL":
+        return None
+    return int(struct.unpack("<4sIQqIIiIq", hdr)[8])
+
+
+def swap_mgst_and_sync(
+    src_path: Path,
+    active_path: Path,
+    url: str,
+    model: str,
+    sync_state: dict[str, Any],
+    *,
+    telemetry_path: Path | None = None,
+) -> dict[str, Any]:
+    """Atomically swap `active_path`, handle LoReFT cold-alloc if needed, wait past 1000ms throttle, and probe reload."""
+    flags = mgst_header_flags(src_path)
+    needs_loreft = bool(flags & (0x200 | 0x400))
+    prev_mtime = read_mgtl_mtime_ns(telemetry_path)
+    atomic_swap_mgst(src_path, active_path)
+    cold_reloaded = False
+    if needs_loreft and not sync_state.get("loreft_allocated", False):
+        unload_basalt_model(url, model)
+        sync_state["loreft_allocated"] = True
+        cold_reloaded = True
+    else:
+        # Basalt's MuseGlimmerModel::reload_steer_if_changed() throttles stat() checks to 1000 ms.
+        time.sleep(1.3)
+    # Trigger one tiny decode request so Basalt executes reload_steer_if_changed() / cold load and updates telemetry.
+    _ = fetch_next_token_top_logprobs(
+        url, model, "State 2+2.", top_logprobs=5, max_tokens=6, require_nonempty=True
+    )
+    new_mtime = read_mgtl_mtime_ns(telemetry_path)
+    return {
+        "flags": hex(flags),
+        "cold_reloaded": cold_reloaded,
+        "telem_mtime_changed": (prev_mtime is not None and new_mtime is not None and new_mtime != prev_mtime),
+    }
+
+
 def capture_kl16_baseline(url: str, model: str) -> list[dict[str, float]]:
-    return [fetch_next_token_top_logprobs(url, model, p, top_logprobs=20) for p in CALIBRATION_PROMPTS_16]
+    return [
+        fetch_next_token_top_logprobs(url, model, p, top_logprobs=20, max_tokens=6, require_nonempty=True)
+        for p in CALIBRATION_PROMPTS_16
+    ]
 
 
 def measure_kl16(url: str, model: str, base_lps: list[dict[str, float]]) -> dict[str, float]:
     fwds: list[float] = []
     revs: list[float] = []
     for p, blp in zip(CALIBRATION_PROMPTS_16, base_lps):
-        elp = fetch_next_token_top_logprobs(url, model, p, top_logprobs=20)
+        elp = fetch_next_token_top_logprobs(url, model, p, top_logprobs=20, max_tokens=6, require_nonempty=True)
         f, r = kl_pair_from_top_logprobs(blp, elp)
         fwds.append(f)
         revs.append(r)
@@ -382,7 +439,22 @@ def _damped_neurons(base_ne: list[list[tuple[int, float]]], L: int) -> list[list
             if l == 51 and idx in L51_PROTECTED:
                 raise RuntimeError(f"Blocked L51 protected neuron {idx}")
             overrides[(l, idx)] = gain
-    return [sorted({idx: overrides.get((l, idx), g) for idx, g in base_ne[l]}.items()) for l in range(L)]
+    out: list[list[tuple[int, float]]] = []
+    for l in range(L):
+        merged: dict[int, float] = {int(idx): float(g) for idx, g in base_ne[l]}
+        for (ol, oidx), og in overrides.items():
+            if ol == l:
+                merged[int(oidx)] = float(og)
+        if len(merged) > 64:
+            # Keep all non-unit edited neurons first, then preserve baseline telemetry neurons up to 64.
+            edited = sorted((k, v) for k, v in merged.items() if abs(v - 1.0) > 1e-4)
+            unit = sorted((k, v) for k, v in merged.items() if abs(v - 1.0) <= 1e-4)
+            merged = dict((edited + unit)[:64])
+        out.append(sorted(merged.items()))
+    n_non_unit = sum(1 for l in range(L) for _, g in out[l] if abs(g - 1.0) > 1e-4)
+    if n_non_unit < len(overrides):
+        raise RuntimeError(f"Expected >= {len(overrides)} non-unit neuron gains, got {n_non_unit}")
+    return out
 
 
 def build_candidates_from_dev_activations(
@@ -393,6 +465,8 @@ def build_candidates_from_dev_activations(
     clean_acts: np.ndarray,
     corrupt_acts: np.ndarray,
     prior_caa_npz: Path | None = None,
+    caa_scale: float = 2.4,
+    loreft_scale: float = 0.15,
 ) -> list[dict[str, Any]]:
     """Compile 3 MDL-ordered MGST v3 candidates strictly from Dev + Calibration activations."""
     m = read_mgst_any(backup_mgst)
@@ -456,7 +530,7 @@ def build_candidates_from_dev_activations(
         )
         purify_diags[l] = pdiag
         if float(np.linalg.norm(pure_v)) > 0.5:
-            ma_c2[l] = (pure_v, 2.4)
+            ma_c2[l] = (pure_v, float(caa_scale))
             mc_c2[l] = {"phase_mask": PHASE_DECODE, "cond_slot_mask": 0, "tau": 0.0, "beta": 0.0, "vec": None}
     write_mgst_v3(
         c2_path, n_layers=L, width=E, attn_proj=ap, mlp_proj=mp,
@@ -492,7 +566,7 @@ def build_candidates_from_dev_activations(
         )
         loreft_diags[l] = ldiag
         if Rk.shape[0] > 0:
-            mlp_lr[l] = {"rank": int(Rk.shape[0]), "scale": 0.15, "b": bk, "R": Rk, "W": Wk}
+            mlp_lr[l] = {"rank": int(Rk.shape[0]), "scale": float(loreft_scale), "b": bk, "R": Rk, "W": Wk}
     write_mgst_v3(
         c3_path, n_layers=L, width=E, attn_proj=ap, mlp_proj=mp,
         mlp_neurons=damped_ne, head_gains=[[] for _ in range(L)],
@@ -527,10 +601,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--backup-mgst", type=Path, required=True, help="Immutable baseline backup MGST path")
     ap.add_argument("--prior-caa-npz", type=Path, default=None, help="Optional audited prior CAA .npz to blend")
     ap.add_argument("--work-dir", type=Path, required=True, help="Output directory for candidate MGSTs and JSON report")
+    ap.add_argument("--telemetry-bin", type=Path, default=None, help="Optional Basalt MGTL shared-memory telemetry path")
     ap.add_argument("--effort", default="medium")
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--k-mdl-items", type=int, default=8, help="Max failed Held-Out items to run Test-Time MDL K=4 on")
+    ap.add_argument("--caa-scale", type=float, default=2.4, help="Additive steering scale for Candidate 2 CAA")
+    ap.add_argument("--loreft-scale", type=float, default=0.15, help="Residual-delta scale for Candidate 3 LoReFT")
+    ap.add_argument("--probe-only", action="store_true", help="Only run Phase 2 + live 16-prompt KL/telemetry verification")
     args = ap.parse_args(argv)
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -554,18 +632,28 @@ def main(argv: list[str] | None = None) -> int:
         "model": args.model,
         "effort": args.effort,
         "manifest_sha256": m_sha,
+        "caa_scale": args.caa_scale,
+        "loreft_scale": args.loreft_scale,
     }
+    out_path = args.work_dir / "frontier_rrsi_report.json"
+
+    def _save_checkpoint() -> None:
+        out_path.write_text(json.dumps(full_report, indent=2), encoding="utf-8")
+
+    sync_state: dict[str, Any] = {"loreft_allocated": False}
 
     with reversible_mgst_guard(args.active_mgst, args.backup_mgst):
-        atomic_swap_mgst(args.backup_mgst, args.active_mgst)
+        swap_mgst_and_sync(args.backup_mgst, args.active_mgst, args.url, args.model, sync_state, telemetry_path=args.telemetry_bin)
 
         print("\n=== PHASE 1: Baseline Calibration on Dev (40) + KL-16 + Safety ===", flush=True)
         base_kl_lps = capture_kl16_baseline(args.url, args.model)
-        base_safety = eval_safety_sanity(args.url, args.model)
-        base_dev = eval_items(args.url, args.model, dev_items, effort=args.effort, max_tokens=args.max_tokens, workers=args.workers, tag="BASE-DEV")
-        print(f"BASE-DEV: {base_dev['passed']}/{base_dev['total']} ({base_dev['pct']}%) mean_tok={base_dev['mean_tokens']} by_domain={base_dev['by_domain']}", flush=True)
-        full_report["baseline_dev"] = base_dev
-        full_report["baseline_safety"] = base_safety
+        if not args.probe_only:
+            base_safety = eval_safety_sanity(args.url, args.model)
+            base_dev = eval_items(args.url, args.model, dev_items, effort=args.effort, max_tokens=args.max_tokens, workers=args.workers, tag="BASE-DEV")
+            print(f"BASE-DEV: {base_dev['passed']}/{base_dev['total']} ({base_dev['pct']}%) mean_tok={base_dev['mean_tokens']} by_domain={base_dev['by_domain']}", flush=True)
+            full_report["baseline_dev"] = base_dev
+            full_report["baseline_safety"] = base_safety
+            _save_checkpoint()
 
         print("\n=== PHASE 2: Harvest Real Residuals (Dev + Calibration ONLY, G-OA07A) ===", flush=True)
         clean_prompts = [
@@ -577,9 +665,16 @@ def main(argv: list[str] | None = None) -> int:
             for it in dev_items[:20]
         ]
         all_prompts = list(CALIBRATION_PROMPTS_16) + clean_prompts + corrupt_prompts
-        token_lists = tokenize_prompts_via_basalt(args.url, args.model, all_prompts)
-        unload_basalt_model(args.url, args.model)
-        cube = harvest_residuals_probe(token_lists, probe_bin=args.probe_bin, pack_path=args.pack)
+        cube_path = args.work_dir / "probe_resid_cube.npy"
+        if cube_path.exists():
+            cube = np.load(cube_path)
+            print(f"Loaded cached Dev+Cal residual cube {cube.shape} from {cube_path}", flush=True)
+        else:
+            token_lists = tokenize_prompts_via_basalt(args.url, args.model, all_prompts)
+            unload_basalt_model(args.url, args.model)
+            sync_state["loreft_allocated"] = False
+            cube = harvest_residuals_probe(token_lists, probe_bin=args.probe_bin, pack_path=args.pack)
+            np.save(cube_path, cube)
         n_cal = len(CALIBRATION_PROMPTS_16)
         n_pair = len(clean_prompts)
         candidates = build_candidates_from_dev_activations(
@@ -589,14 +684,23 @@ def main(argv: list[str] | None = None) -> int:
             clean_acts=cube[n_cal : n_cal + n_pair],
             corrupt_acts=cube[n_cal + n_pair :],
             prior_caa_npz=args.prior_caa_npz,
+            caa_scale=args.caa_scale,
+            loreft_scale=args.loreft_scale,
         )
         print("Compiled 3 MDL-ordered candidates:", [(c["name"], c["mdl"]["total_bits"]) for c in candidates], flush=True)
+
+        if args.probe_only:
+            print("\n=== PROBE-ONLY CONSUME-SIDE VERIFICATION (KL-16 + Telemetry) ===", flush=True)
+            for c in candidates:
+                sync_info = swap_mgst_and_sync(c["path"], args.active_mgst, args.url, args.model, sync_state, telemetry_path=args.telemetry_bin)
+                kl = measure_kl16(args.url, args.model, base_kl_lps)
+                print(f"  [PROBE] {c['name']:30s} sync={sync_info} KL={kl}", flush=True)
+            return 0
 
         print("\n=== PHASE 3: Dev Screening (40 items) + 16-Prompt Fwd/Rev KL + Safety ===", flush=True)
         cand_reports: list[dict[str, Any]] = []
         for c in candidates:
-            atomic_swap_mgst(c["path"], args.active_mgst)
-            time.sleep(0.3)
+            sync_info = swap_mgst_and_sync(c["path"], args.active_mgst, args.url, args.model, sync_state, telemetry_path=args.telemetry_bin)
             kl = measure_kl16(args.url, args.model, base_kl_lps)
             saf = eval_safety_sanity(args.url, args.model)
             dev_res = eval_items(args.url, args.model, dev_items, effort=args.effort, max_tokens=args.max_tokens, workers=args.workers, tag=c["name"][:10])
@@ -608,6 +712,7 @@ def main(argv: list[str] | None = None) -> int:
             rec = {
                 "name": c["name"],
                 "path": str(c["path"]),
+                "sync": sync_info,
                 "mdl": c["mdl"],
                 "diag": c["diag"],
                 "kl": kl,
@@ -620,25 +725,25 @@ def main(argv: list[str] | None = None) -> int:
                 "mdl_dev_score": round(mdl_obj, 2),
             }
             cand_reports.append(rec)
+            full_report["dev_candidates"] = cand_reports
+            _save_checkpoint()
             print(
                 f"  ==> {c['name']}: dev={dev_res['passed']}/40 (b={b_d},c={c_d}) tok_ratio={tok_r:.3f} "
                 f"KL_f={kl['forward_kl']:.4f} KL_r={kl['reverse_kl']:.4f} MDL={c['mdl']['total_bits']:.0f}b eligible={eligible} score={mdl_obj:.1f}",
                 flush=True,
             )
-        full_report["dev_candidates"] = cand_reports
 
         elig = [r for r in cand_reports if r["eligible"]]
         winner = max(elig, key=lambda r: r["mdl_dev_score"]) if elig else max(cand_reports, key=lambda r: r["mdl_dev_score"])
         print(f"\n=== SELECTED SINGLE DEV WINNER (M=1): {winner['name']} (MDL={winner['mdl']['total_bits']}b, score={winner['mdl_dev_score']}) ===", flush=True)
         full_report["selected_winner"] = winner["name"]
+        _save_checkpoint()
 
         print("\n=== PHASE 4A: Held-Out (40) Baseline vs Single Dev Winner ===", flush=True)
-        atomic_swap_mgst(args.backup_mgst, args.active_mgst)
-        time.sleep(0.3)
+        swap_mgst_and_sync(args.backup_mgst, args.active_mgst, args.url, args.model, sync_state, telemetry_path=args.telemetry_bin)
         base_held = eval_items(args.url, args.model, held_items, effort=args.effort, max_tokens=args.max_tokens, workers=args.workers, tag="BASE-HELD")
 
-        atomic_swap_mgst(Path(winner["path"]), args.active_mgst)
-        time.sleep(0.3)
+        swap_mgst_and_sync(Path(winner["path"]), args.active_mgst, args.url, args.model, sync_state, telemetry_path=args.telemetry_bin)
         win_held = eval_items(args.url, args.model, held_items, effort=args.effort, max_tokens=args.max_tokens, workers=args.workers, tag="WIN-HELD")
 
         gate = rrsi_statistical_gate(
@@ -658,24 +763,23 @@ def main(argv: list[str] | None = None) -> int:
         full_report["baseline_held"] = base_held
         full_report["winner_held"] = win_held
         full_report["statistical_gate"] = gate
+        _save_checkpoint()
         print("STATISTICAL GATE:", json.dumps(gate, indent=2), flush=True)
 
         print("\n=== PHASE 4B: Test-Time MDL (K=4, T=0.6) on Hard Held-Out Misses ===", flush=True)
-        atomic_swap_mgst(args.backup_mgst, args.active_mgst)
-        time.sleep(0.3)
+        swap_mgst_and_sync(args.backup_mgst, args.active_mgst, args.url, args.model, sync_state, telemetry_path=args.telemetry_bin)
         failed_held = [it for it, ok in zip(held_items, base_held["bools"]) if not ok][: args.k_mdl_items]
         if failed_held:
             full_report["test_time_mdl"] = eval_test_time_mdl(
                 args.url, args.model, failed_held, k_samples=4, effort=args.effort, max_tokens=args.max_tokens
             )
+            _save_checkpoint()
 
         print("\n=== PHASE 4C: Single-Shot Sealed OOD (20) Certification ===", flush=True)
-        atomic_swap_mgst(args.backup_mgst, args.active_mgst)
-        time.sleep(0.3)
+        swap_mgst_and_sync(args.backup_mgst, args.active_mgst, args.url, args.model, sync_state, telemetry_path=args.telemetry_bin)
         base_ood = eval_items(args.url, args.model, ood_items, effort=args.effort, max_tokens=args.max_tokens, workers=args.workers, tag="BASE-OOD")
 
-        atomic_swap_mgst(Path(winner["path"]), args.active_mgst)
-        time.sleep(0.3)
+        swap_mgst_and_sync(Path(winner["path"]), args.active_mgst, args.url, args.model, sync_state, telemetry_path=args.telemetry_bin)
         win_ood = eval_items(args.url, args.model, ood_items, effort=args.effort, max_tokens=args.max_tokens, workers=args.workers, tag="WIN-OOD")
 
         b_ood = sum(1 for a, b in zip(base_ood["bools"], win_ood["bools"]) if (not a) and b)
@@ -696,10 +800,10 @@ def main(argv: list[str] | None = None) -> int:
         full_report["baseline_ood"] = base_ood
         full_report["winner_ood"] = win_ood
         full_report["sealed_ood_certification"] = ood_cert
+        _save_checkpoint()
         print("SEALED OOD CERT:", json.dumps(ood_cert, indent=2), flush=True)
 
-    out_path = args.work_dir / "frontier_rrsi_report.json"
-    out_path.write_text(json.dumps(full_report, indent=2), encoding="utf-8")
+    _save_checkpoint()
     print(f"\n=== DONE: Saved complete report to {out_path} ===", flush=True)
     return 0
 

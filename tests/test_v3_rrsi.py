@@ -296,3 +296,54 @@ def test_frontier_100_verifiers_and_statistical_gate() -> None:
         {"answer_key": "B", "trace": "def f(x): return x\n", "train_residual_bits": 0.0},
     ])
     assert ranked[0]["answer_key"] == "B"
+
+
+def test_damped_neurons_inserts_new_neurons_and_preserves_telemetry() -> None:
+    from glimmer_lens.run_frontier_rrsi import CONCEPT_NEURONS_SAFE, _damped_neurons
+
+    base_ne = [[] for _ in range(52)]
+    base_ne[45] = [(100, 1.0), (200, 1.0)]
+    out = _damped_neurons(base_ne, 52)
+    expected = sum(len(v) for v in CONCEPT_NEURONS_SAFE.values())
+    non_unit = [(l, idx, g) for l in range(52) for idx, g in out[l] if abs(g - 1.0) > 1e-4]
+    assert len(non_unit) == expected
+    assert (100, 1.0) in out[45] and (200, 1.0) in out[45]
+    assert (7612, 0.40) in out[45]
+    assert all(len(layer_ne) <= 64 for layer_ne in out)
+
+
+def test_fetch_next_token_top_logprobs_reads_reasoning_content(monkeypatch) -> None:
+    import io
+    import json
+    from glimmer_lens.rrsi import fetch_next_token_top_logprobs
+
+    payload = {
+        "choices": [
+            {
+                "logprobs": {
+                    "content": [],
+                    "reasoning_content": [
+                        {
+                            "token": "First",
+                            "logprob": -0.2,
+                            "top_logprobs": [
+                                {"token": "First", "logprob": -0.2},
+                                {"token": "Let", "logprob": -1.8},
+                            ],
+                        }
+                    ],
+                }
+            }
+        ]
+    }
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=120: _FakeResp(json.dumps(payload).encode()))
+    got = fetch_next_token_top_logprobs("http://127.0.0.1:8080", "muse-glimmer-1.5", "hello", require_nonempty=True)
+    assert got == {"First": -0.2, "Let": -1.8}
