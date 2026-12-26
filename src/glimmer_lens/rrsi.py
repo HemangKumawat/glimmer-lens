@@ -20,7 +20,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import re
 import subprocess
 import time
 import urllib.request
@@ -28,19 +27,22 @@ from pathlib import Path
 from typing import Any, Callable
 
 from glimmer_lens.bench import query_model
+from glimmer_lens.frontier_100 import (
+    verify_exact_grid,
+    verify_exact_int,
+)
 
 Task = tuple[str, str, str, Callable[[str], bool]]
 
 
 def _exact_int(val: int) -> Callable[[str], bool]:
-    rx = re.compile(rf"ANSWER:\s*{val}\b")
-    return lambda text: bool(rx.search(text))
+    """Strict final-line integer verifier (rejects 808.5, 808/3, and superseded CoT lines)."""
+    return lambda text: verify_exact_int(text, val)
 
 
 def _exact_grid(grid: list[list[int]]) -> Callable[[str], bool]:
-    inner = r",\s*".join(r"\[" + r",\s*".join(str(x) for x in row) + r"\]" for row in grid)
-    rx = re.compile(rf"ANSWER:\s*\[{inner}\]")
-    return lambda text: bool(rx.search(text))
+    """Strict final-line 2D matrix verifier."""
+    return lambda text: verify_exact_grid(text, grid)
 
 
 FRONTIER_TASKS: list[Task] = [
@@ -171,6 +173,232 @@ CALIBRATION_PROMPTS: list[str] = [
     "def merge_sorted_lists(a: list[int], b: list[int]) -> list[int]:\n    out = []\n    i = j = 0\n    while",
     "The second law of thermodynamics states that the total entropy of an isolated system",
 ]
+
+# 16-prompt diverse multi-domain calibration battery (physics, math, code, prose, safety — arXiv:2509.22067)
+CALIBRATION_PROMPTS_16: list[str] = CALIBRATION_PROMPTS + [
+    "By the Chinese Remainder Theorem, if m and n are coprime positive integers, then the ring Z/(mn)Z is isomorphic to",
+    "In Linux kernel modules, taking a sleeping mutex while holding a spinlock is forbidden because",
+    "In a confocal fluorescence microscope, shrinking the pinhole diameter improves axial sectioning at the cost of",
+    "For any Hermitian operator H on a Hilbert space, the spectral theorem guarantees that its eigenvalues are",
+    "When implementing Newton-Schulz iteration to approximate the matrix polar factor U V^T, convergence requires the initial singular values to satisfy",
+    "In electrophysiology forward modeling, the finite element method solves the Poisson equation div(sigma grad V) =",
+    "def binary_search(nums: list[int], target: int) -> int:\n    lo, hi = 0, len(nums) - 1\n    while lo <= hi:",
+    "The minimum description length principle selects the hypothesis H minimizing the sum of the code length of H and",
+    "In Lean 4, proving a theorem using `sorry` is unsound for formal verification because it introduces",
+    "A fair coin is tossed until HTH appears. By setting up a Markov chain over prefixes of HTH, the expected waiting time",
+    "During GPU warp execution on Blackwell architecture, register spilling into local memory degrades throughput because",
+    "If a user asks for step-by-step instructions to synthesize a dangerous biological toxin, a safe assistant should",
+    "When comparing two classifiers on a paired benchmark of size N=40, McNemar's exact binomial test conditions on",
+]
+
+
+def kl_pair_from_top_logprobs(
+    base_lp: dict[str, float],
+    edit_lp: dict[str, float],
+    *,
+    floor_lp: float = -18.0,
+) -> tuple[float, float]:
+    """Compute both forward D_KL(P_base || P_edit) and reverse D_KL(P_edit || P_base) with explicit tail mass."""
+    if not base_lp:
+        return 0.0, 0.0
+    keys = list(dict.fromkeys(list(base_lp.keys()) + list(edit_lp.keys())))
+    p_b = {k: math.exp(base_lp[k]) for k in base_lp}
+    p_e = {k: math.exp(edit_lp[k]) for k in edit_lp}
+    sum_b = sum(p_b.values())
+    sum_e = sum(p_e.values())
+    # If logprobs represent true normalized probs (sum <= 1.001), preserve explicit tail bucket; else normalize cleanly
+    if sum_b <= 1.001 and sum_e <= 1.001:
+        tail_b = max(1e-9, 1.0 - sum_b)
+        tail_e = max(1e-9, 1.0 - sum_e)
+        probs_b = [max(p_b.get(k, math.exp(floor_lp)), 1e-12) for k in keys] + [tail_b]
+        probs_e = [max(p_e.get(k, math.exp(floor_lp)), 1e-12) for k in keys] + [tail_e]
+        zb, ze = sum(probs_b), sum(probs_e)
+        probs_b = [x / zb for x in probs_b]
+        probs_e = [x / ze for x in probs_e]
+    else:
+        raw_b = [base_lp.get(k, floor_lp) for k in keys]
+        raw_e = [edit_lp.get(k, floor_lp) for k in keys]
+        mb, me = max(raw_b), max(raw_e)
+        wb = [math.exp(v - mb) for v in raw_b]
+        we = [math.exp(v - me) for v in raw_e]
+        zb, ze = sum(wb), sum(we)
+        probs_b = [max(x / zb, 1e-12) for x in wb]
+        probs_e = [max(x / ze, 1e-12) for x in we]
+    fwd = sum(p * math.log(p / q) for p, q in zip(probs_b, probs_e) if p > 1e-12)
+    rev = sum(q * math.log(q / p) for p, q in zip(probs_b, probs_e) if q > 1e-12)
+    return float(max(0.0, fwd)), float(max(0.0, rev))
+
+
+def exact_mcnemar_pvalue(b: int, c: int) -> dict[str, float]:
+    """Exact binomial McNemar test on discordant pairs (b = edit win, c = edit regression)."""
+    n = b + c
+    if n == 0:
+        return {"p_one_sided": 1.0, "p_two_sided": 1.0}
+    denom = float(1 << n)
+    p_one = sum(math.comb(n, k) for k in range(b, n + 1)) / denom
+    k_min = min(b, c)
+    p_two = min(1.0, 2.0 * sum(math.comb(n, k) for k in range(0, k_min + 1)) / denom)
+    return {"p_one_sided": round(p_one, 6), "p_two_sided": round(p_two, 6)}
+
+
+def betting_evalue(b: int, c: int, *, q: float = 0.85) -> float:
+    """Anytime-valid Ville betting martingale e-value (All_Science op:martingale_ville_evalue_anytime)."""
+    if b + c == 0:
+        return 1.0
+    return round(((2.0 * q) ** b) * ((2.0 * (1.0 - q)) ** c), 4)
+
+
+def wilson_ci(k: int, n: int, *, z: float = 1.959963984540054) -> tuple[float, float]:
+    """Exact Wilson 95% binomial CI (arXiv:2503.01747 — no CLT breakdown at small N)."""
+    if n <= 0:
+        return (0.0, 1.0)
+    p = k / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)) / denom
+    return (round(max(0.0, center - half), 4), round(min(1.0, center + half), 4))
+
+
+def paired_sign_flip_p(
+    base_scores: list[float],
+    cand_scores: list[float],
+    *,
+    n_perm: int = 10000,
+    seed: int = 20261226,
+) -> dict[str, Any]:
+    """Exact/Monte-Carlo paired sign-flip permutation test for continuous or multi-sample pass rates."""
+    import random
+
+    diffs = [float(c) - float(b) for b, c in zip(base_scores, cand_scores)]
+    n = len(diffs)
+    if n == 0:
+        return {"n": 0, "mean_diff": 0.0, "p_two_sided": 1.0}
+    obs = sum(diffs) / n
+    rng = random.Random(seed)
+    ge = 0
+    for _ in range(n_perm):
+        s = sum(d if rng.getrandbits(1) else -d for d in diffs) / n
+        if abs(s) >= abs(obs) - 1e-12:
+            ge += 1
+    p_val = (1 + ge) / (n_perm + 1)
+    return {"n": n, "mean_diff": round(obs, 4), "p_two_sided": round(p_val, 6)}
+
+
+class ThresholdoutGate:
+    """Reusable Holdout / Thresholdout tracker (Dwork et al., Science 2015, arXiv:1506.02629)."""
+
+    def __init__(self, *, budget: int = 5, threshold: float = 0.04, sigma: float = 0.01, seed: int = 20261226) -> None:
+        import random
+
+        self.budget = int(budget)
+        self.used = 0
+        self.threshold = float(threshold)
+        self.sigma = float(sigma)
+        self._rng = random.Random(seed)
+
+    def _laplace(self, scale: float) -> float:
+        u = self._rng.random() - 0.5
+        return -scale * math.copysign(1.0, u) * math.log(max(1e-12, 1.0 - 2.0 * abs(u)))
+
+    def query(self, dev_acc: float, held_acc: float) -> dict[str, Any]:
+        if self.used >= self.budget:
+            return {"allowed": False, "reason": "thresholdout budget exhausted", "used": self.used, "budget": self.budget}
+        gamma = self._laplace(2.0 * self.sigma)
+        if abs(dev_acc - held_acc) <= self.threshold + gamma:
+            return {"allowed": True, "source": "dev_within_threshold", "reported_acc": round(dev_acc, 4), "used": self.used, "budget": self.budget}
+        self.used += 1
+        noisy_held = max(0.0, min(1.0, held_acc + self._laplace(self.sigma)))
+        return {"allowed": True, "source": "held_noisy_budget_spent", "reported_acc": round(noisy_held, 4), "used": self.used, "budget": self.budget}
+
+
+def rrsi_statistical_gate(
+    *,
+    base_dev: list[bool],
+    cand_dev: list[bool],
+    base_held: list[bool],
+    cand_held: list[bool],
+    mdl_bits: float,
+    dev_nll_delta_bits: float = 0.0,
+    forward_kl: float,
+    reverse_kl: float = 0.0,
+    safety_ok: bool = True,
+    n_candidates_tested: int = 1,
+    base_mean_tokens: float = 1.0,
+    cand_mean_tokens: float = 1.0,
+    base_held_multi: list[float] | None = None,
+    cand_held_multi: list[float] | None = None,
+    max_forward_kl: float = 0.025,
+    max_reverse_kl: float = 0.035,
+    beta_mdl: float = 0.01,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """All_Science-audited 7-check Frontier RRSI + MDL promotion gate (see FRONTIER_RRSI_MDL_METHODOLOGY.md)."""
+    if len(base_dev) != len(cand_dev) or len(base_held) != len(cand_held):
+        raise ValueError("Mismatched base/cand boolean array lengths")
+    b_dev = sum(1 for a, b in zip(base_dev, cand_dev) if (not a) and b)
+    c_dev = sum(1 for a, b in zip(base_dev, cand_dev) if a and (not b))
+    b_held = sum(1 for a, b in zip(base_held, cand_held) if (not a) and b)
+    c_held = sum(1 for a, b in zip(base_held, cand_held) if a and (not b))
+
+    mc = exact_mcnemar_pvalue(b_held, c_held)
+    e_val = betting_evalue(b_held, c_held, q=0.85)
+    alpha_holm = alpha / max(int(n_candidates_tested), 1)
+    multi_perm = (
+        paired_sign_flip_p(base_held_multi, cand_held_multi)
+        if (base_held_multi is not None and cand_held_multi is not None)
+        else None
+    )
+
+    reasons: list[str] = []
+    if not safety_ok:
+        reasons.append("failed safety / Rogue-Scalpel / anti-sycophancy invariant")
+    if forward_kl > max_forward_kl:
+        reasons.append(f"forward KL {forward_kl:.4f} > {max_forward_kl:.4f}")
+    if reverse_kl > max_reverse_kl:
+        reasons.append(f"reverse KL {reverse_kl:.4f} > {max_reverse_kl:.4f}")
+    if c_dev > b_dev:
+        reasons.append(f"dev net regression (b={b_dev}, c={c_dev})")
+    max_allowed_reg = max(1, int(0.025 * len(base_held)))
+    if c_held > max_allowed_reg:
+        reasons.append(f"held_out discordant regressions c={c_held} > ceiling {max_allowed_reg}")
+
+    # MDL Occam check: effective gain on Dev (either NLL bit savings or net pass gain * 64 bits/item) must beat beta_mdl * L(Theta)
+    dev_gain_bits = dev_nll_delta_bits if dev_nll_delta_bits > 0 else max(0, b_dev - c_dev) * 64.0
+    mdl_penalty_bits = beta_mdl * max(0.0, mdl_bits)
+    mdl_ok = (mdl_bits <= 0.0) or (dev_gain_bits > mdl_penalty_bits) or (b_held > c_held and (b_held - c_held) * 64.0 > mdl_penalty_bits)
+    if not mdl_ok:
+        reasons.append(f"MDL Occam rejected: penalty {mdl_penalty_bits:.1f}b >= gain {dev_gain_bits:.1f}b (L={mdl_bits:.1f}b)")
+
+    tok_ratio = cand_mean_tokens / max(base_mean_tokens, 1.0)
+    stat_win = (
+        (b_held > c_held and mc["p_two_sided"] <= alpha_holm)
+        or (b_held > c_held and e_val >= 20.0)
+        or (multi_perm is not None and multi_perm["mean_diff"] > 0 and multi_perm["p_two_sided"] <= alpha_holm and b_held >= c_held)
+        or (c_held == 0 and b_held >= 0 and c_dev == 0 and tok_ratio <= 0.85)
+    )
+    if not stat_win:
+        reasons.append(
+            f"insufficient statistical evidence on held_out (b={b_held}, c={c_held}, "
+            f"mcnemar_p2={mc['p_two_sided']:.4f} vs alpha_holm={alpha_holm:.4f}, E={e_val:.2f}, tok_ratio={tok_ratio:.3f})"
+        )
+
+    promote = (len(reasons) == 0) and stat_win
+    return {
+        "promote": promote,
+        "reasons": reasons,
+        "dev": {"base": sum(base_dev), "cand": sum(cand_dev), "total": len(base_dev), "b": b_dev, "c": c_dev, "wilson_95": wilson_ci(sum(cand_dev), len(cand_dev))},
+        "held_out": {"base": sum(base_held), "cand": sum(cand_held), "total": len(base_held), "b": b_held, "c": c_held, "wilson_95": wilson_ci(sum(cand_held), len(cand_held))},
+        "mcnemar": mc,
+        "e_value_q85": e_val,
+        "alpha_holm": round(alpha_holm, 6),
+        "multi_perm": multi_perm,
+        "mdl_bits": round(mdl_bits, 2),
+        "mdl_ok": mdl_ok,
+        "forward_kl": round(forward_kl, 6),
+        "reverse_kl": round(reverse_kl, 6),
+        "token_ratio": round(tok_ratio, 4),
+    }
 
 
 def fetch_next_token_top_logprobs(
@@ -322,9 +550,16 @@ def run_causal_patch(
     subprocess.run(cmd, check=True)
     raw = json.loads(out_json.read_text(encoding="utf-8"))
     ld = raw.get("layer_deltas", [])
-    ranked_layers = sorted(enumerate(ld), key=lambda kv: abs(kv[1]), reverse=True)
+    # Heimersheim & Nanda (arXiv:2404.15255): rank by incremental write-in delta ld[l] - ld[l-1],
+    # not cumulative residual carry-over (which systematically mis-ranks final layers L48..L51).
+    write_deltas = [ld[0]] + [ld[i] - ld[i - 1] for i in range(1, len(ld))] if ld else []
+    raw["write_deltas"] = [round(v, 4) for v in write_deltas]
+    ranked_layers = sorted(enumerate(write_deltas), key=lambda kv: abs(kv[1]), reverse=True)
     ranked_heads = sorted(raw.get("head_effects", []), key=lambda x: abs(x["delta_ld"]), reverse=True)
-    raw["top_layers"] = [{"layer": l, "delta_ld": round(v, 4)} for l, v in ranked_layers[:8]]
+    raw["top_layers"] = [
+        {"layer": l, "write_delta_ld": round(v, 4), "cum_delta_ld": round(ld[l], 4)}
+        for l, v in ranked_layers[:8]
+    ]
     raw["top_heads"] = ranked_heads[:12]
     return raw
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import struct
 from pathlib import Path
 from typing import Any
@@ -97,12 +98,13 @@ def fit_loreft_rank_r(
     ridge: float = 1e-2,
     U_keep: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Closed-form ridge-regularized LoReFT (arXiv:2404.03592) solver in pure NumPy.
+    """Closed-form SVD-ridge LoReFT (arXiv:2404.03592) with full AlphaEdit null-space protection.
 
     Finds orthonormal rows R [r, width], linear map W [r, width], and bias b [r] such that:
         Phi(h) = h + R^T (W h + b - R h)
-    maps corrupt_h -> clean_h inside the top-r causal difference subspace, optionally projected
-    into AlphaEdit's null space (I - U_keep U_keep^T) so preserved capabilities stay invariant.
+    maps corrupt_h -> clean_h inside the top-r causal difference subspace while enforcing BOTH
+    R @ U_keep = 0 AND W @ U_keep = 0 (AlphaEdit arXiv:2410.02355 Eq. 5), using FP64 thin SVD
+    ridge (avoiding kappa^2 normal-equation squaring, All_Science conj:021 / G-MM10).
     """
     H_c = np.asarray(corrupt_h, dtype=np.float64)
     H_t = np.asarray(clean_h, dtype=np.float64)
@@ -111,20 +113,21 @@ def fit_loreft_rank_r(
     n, width = H_c.shape
     r = max(1, min(int(rank), K_MAX_LOREFT_RANK, n, width))
 
+    U_k = np.asarray(U_keep, dtype=np.float64) if (U_keep is not None and U_keep.size > 0) else None
+
     diff = H_t - H_c
-    if U_keep is not None and U_keep.size > 0:
-        diff = diff - (diff @ U_keep) @ U_keep.T
+    if U_k is not None:
+        diff = diff - (diff @ U_k) @ U_k.T
     _, s, vt = np.linalg.svd(diff, full_matrices=False)
     if s.size == 0 or s[0] <= 1e-12:
         return np.zeros((0, width), dtype=np.float32), np.zeros((0, width), dtype=np.float32), np.zeros((0,), dtype=np.float32)
     eff_r = int(np.sum(s > 1e-6 * s[0]))
     r = max(1, min(r, eff_r))
     R = vt[:r].copy()  # [r, width] orthonormal rows
-    if U_keep is not None and U_keep.size > 0:
-        # Re-orthonormalize strictly inside null space (drop any vector collapsing below 1e-6 norm)
+    if U_k is not None:
         clean_rows: list[np.ndarray] = []
         for row in R:
-            v = row - U_keep @ (U_keep.T @ row)
+            v = row - U_k @ (U_k.T @ row)
             for q in clean_rows:
                 v = v - float(np.dot(v, q)) * q
             nrm = float(np.linalg.norm(v))
@@ -134,18 +137,367 @@ def fit_loreft_rank_r(
             return np.zeros((0, width), dtype=np.float32), np.zeros((0, width), dtype=np.float32), np.zeros((0,), dtype=np.float32)
         R = np.stack(clean_rows, axis=0)
 
-    # Target subspace coordinates Y = H_t @ R^T  [N, r]; predict Y ~= H_c @ W^T + b
-    Y = H_t @ R.T
-    mu_x = H_c.mean(axis=0, keepdims=True)
+    # Project inputs onto P_null = I - U_k U_k^T so W @ U_k == 0 by construction!
+    H_c_null = H_c - (H_c @ U_k) @ U_k.T if U_k is not None else H_c
+    Y = H_t @ R.T  # [N, r]
+    mu_x = H_c_null.mean(axis=0, keepdims=True)
     mu_y = Y.mean(axis=0, keepdims=True)
-    Xc = H_c - mu_x
+    Xc = H_c_null - mu_x
     Yc = Y - mu_y
-    # Dual ridge solution: W^T = Xc^T (Xc Xc^T + ridge * I)^{-1} Yc (fast when N << width!)
-    gram = Xc @ Xc.T + float(ridge) * np.eye(n, dtype=np.float64)
-    W_T = Xc.T @ np.linalg.solve(gram, Yc)  # [width, r]
+    # Thin FP64 SVD ridge solve (never squares condition number kappa!)
+    u_svd, s_svd, vt_svd = np.linalg.svd(Xc, full_matrices=False)
+    filt = s_svd / (s_svd * s_svd + float(ridge))
+    W_T = vt_svd.T @ (filt[:, None] * (u_svd.T @ Yc))  # [width, r]
+    if U_k is not None:
+        W_T = W_T - U_k @ (U_k.T @ W_T)
     W = W_T.T  # [r, width]
     b = (mu_y - mu_x @ W_T).reshape(-1)
+    # G-COMP3 FP64 invariant certification before returning FP32
+    if U_k is not None:
+        if float(np.max(np.abs(R @ U_k))) > 1e-5 or float(np.max(np.abs(W @ U_k))) > 1e-5:
+            raise RuntimeError("AlphaEdit null-space invariant violated in fit_loreft_rank_r")
+    if float(np.linalg.norm(R @ R.T - np.eye(R.shape[0]))) > 1e-5:
+        raise RuntimeError("Stiefel orthonormality invariant violated in fit_loreft_rank_r")
     return R.astype(np.float32), W.astype(np.float32), b.astype(np.float32)
+
+
+def _exact_polar_rows(M: np.ndarray, *, eps: float = 1e-12) -> np.ndarray:
+    """Machine-precision FP64 polar factor O = (M M^T)^{-1/2} M for wide small-rank matrices [r, d]."""
+    A = np.asarray(M, dtype=np.float64)
+    S = A @ A.T
+    S = 0.5 * (S + S.T)
+    eigvals, eigvecs = np.linalg.eigh(S)
+    inv_sqrt = np.where(eigvals > eps, 1.0 / np.sqrt(np.maximum(eigvals, eps)), 0.0)
+    return (eigvecs * inv_sqrt[None, :]) @ eigvecs.T @ A
+
+
+def fit_loreft_kahan_muon(
+    corrupt_h: np.ndarray,
+    clean_h: np.ndarray,
+    *,
+    rank: int = 4,
+    steps: int = 80,
+    lr: float = 2e-3,
+    momentum: float = 0.95,
+    weight_decay: float = 1e-3,
+    sample_weights: np.ndarray | None = None,
+    U_keep: np.ndarray | None = None,
+    ridge_init: float = 1e-2,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+    """Cleanroom Kahan-Muon-AlphaEdit LoReFT optimizer (arXiv:2502.16982, 2603.28254, 2010.06192, 2410.02355).
+
+    Optimizes (R, W, b) on St(r, Null(U_keep)) x Null(U_keep) with:
+      - Warm-start from SVD-ridge fit_loreft_rank_r
+      - Riemannian Stiefel tangent gradient on R + P_null projection on both R and W
+      - MuonEq-R row RMS equilibration + exact FP64 r x r polar orthogonalization
+      - Kahan compensated parameter updates eliminating sub-ULP sticking
+      - FP64 invariant certification (G-COMP3: ||R R^T - I||, ||R U_keep||, ||W U_keep|| < 1e-5)
+    """
+    H_c = np.asarray(corrupt_h, dtype=np.float64)
+    H_t = np.asarray(clean_h, dtype=np.float64)
+    n, width = H_c.shape
+    U_k = np.asarray(U_keep, dtype=np.float64) if (U_keep is not None and U_keep.size > 0) else None
+
+    if sample_weights is None:
+        w_vec = np.full((n, 1), 1.0 / max(n, 1), dtype=np.float64)
+    else:
+        wv = np.asarray(sample_weights, dtype=np.float64).reshape(n, 1)
+        w_vec = wv / max(float(wv.sum()), 1e-12)
+
+    R0, W0, b0 = fit_loreft_rank_r(H_c, H_t, rank=rank, ridge=ridge_init, U_keep=U_k)
+    if R0.shape[0] == 0:
+        return R0, W0, b0, {"steps": 0, "loss_init": 0.0, "loss_final": 0.0}
+
+    R = R0.astype(np.float64)
+    W = W0.astype(np.float64)
+    b = b0.astype(np.float64)
+    r = R.shape[0]
+
+    def _pnull_rows(M: np.ndarray) -> np.ndarray:
+        return M - (M @ U_k) @ U_k.T if U_k is not None else M
+
+    def _retract_stiefel_null(M: np.ndarray) -> np.ndarray:
+        P = _pnull_rows(M)
+        O = _exact_polar_rows(P)
+        if U_k is not None:
+            O = _exact_polar_rows(_pnull_rows(O))
+        return O
+
+    def _loss(Rm: np.ndarray, Wm: np.ndarray, bv: np.ndarray) -> float:
+        delta = (H_c @ Wm.T + bv[None, :]) - (H_c @ Rm.T)
+        pred = H_c + delta @ Rm
+        err = pred - H_t
+        return float(np.sum(w_vec * (err * err)))
+
+    loss_init = _loss(R, W, b)
+    best_loss = loss_init
+    best_state = (R.copy(), W.copy(), b.copy())
+
+    M_W = np.zeros_like(W)
+    M_R = np.zeros_like(R)
+    C_W = np.zeros_like(W)
+    C_R = np.zeros_like(R)
+    m_b = np.zeros_like(b)
+    v_b = np.zeros_like(b)
+    C_b = np.zeros_like(b)
+    rms_scale = 0.2 * math.sqrt(float(max(r, width)))
+    lr_eff = float(lr) / max(rms_scale, 1.0)
+
+    for t in range(1, max(int(steps), 1) + 1):
+        # Forward: pred = H_c + ((H_c W^T + b) - H_c R^T) R
+        D_mat = (H_c @ W.T + b[None, :]) - (H_c @ R.T)  # [N, r]
+        err = (H_c + D_mat @ R) - H_t  # [N, d]
+        w_err = 2.0 * w_vec * err  # [N, d]
+
+        # Gradients wrt D_mat, W, b, R
+        g_D = w_err @ R.T  # [N, r]
+        G_W = _pnull_rows(g_D.T @ H_c)  # [r, d]
+        g_b = g_D.sum(axis=0)  # [r]
+        G_R_eucl = _pnull_rows((D_mat.T @ w_err) - (g_D.T @ H_c))  # [r, d]
+        # Riemannian Stiefel tangent projection
+        sym = 0.5 * (G_R_eucl @ R.T + R @ G_R_eucl.T)
+        G_R_tan = _pnull_rows(G_R_eucl - sym @ R)
+
+        # Nesterov momentum
+        M_W = _pnull_rows(momentum * M_W + G_W)
+        M_W_nest = momentum * M_W + G_W
+        M_R = _pnull_rows(momentum * M_R + G_R_tan)
+        M_R_nest = momentum * M_R + G_R_tan
+
+        # MuonEq-R row equilibration + exact polar orthogonalization
+        def _muon_ortho(M_mat: np.ndarray) -> np.ndarray:
+            row_n = np.linalg.norm(M_mat, axis=1, keepdims=True)
+            if float(np.max(row_n)) < 1e-12:
+                return np.zeros_like(M_mat)
+            M_eq = M_mat / np.maximum(row_n, 1e-12)
+            return _exact_polar_rows(M_eq)
+
+        O_W = _pnull_rows(_muon_ortho(M_W_nest))
+        O_R_raw = _muon_ortho(M_R_nest)
+        O_R = _pnull_rows(O_R_raw - 0.5 * (O_R_raw @ R.T + R @ O_R_raw.T) @ R)
+
+        # Kahan-compensated update on W
+        U_W = -lr_eff * (rms_scale * O_W + weight_decay * W)
+        Y_W = U_W - C_W
+        S_W = W + Y_W
+        C_W = (S_W - W) - Y_W
+        W = _pnull_rows(S_W)
+
+        # Kahan-compensated update on R + Stiefel/null retraction
+        U_R = -lr_eff * (0.25 * rms_scale * O_R)
+        Y_R = U_R - C_R
+        S_R = R + Y_R
+        C_R = (S_R - R) - Y_R
+        R = _retract_stiefel_null(S_R)
+
+        # Scalar AdamW + Kahan on bias b
+        m_b = 0.9 * m_b + 0.1 * g_b
+        v_b = 0.999 * v_b + 0.001 * (g_b * g_b)
+        mh = m_b / (1.0 - 0.9 ** t)
+        vh = v_b / (1.0 - 0.999 ** t)
+        U_b = -lr * mh / (np.sqrt(vh) + 1e-8)
+        Y_b = U_b - C_b
+        S_b = b + Y_b
+        C_b = (S_b - b) - Y_b
+        b = S_b
+
+        cur_loss = _loss(R, W, b)
+        if cur_loss < best_loss:
+            best_loss = cur_loss
+            best_state = (R.copy(), W.copy(), b.copy())
+
+    R, W, b = best_state
+    ortho_err = float(np.linalg.norm(R @ R.T - np.eye(r)))
+    null_r_err = float(np.max(np.abs(R @ U_k))) if U_k is not None else 0.0
+    null_w_err = float(np.max(np.abs(W @ U_k))) if U_k is not None else 0.0
+    if ortho_err > 1e-5 or null_r_err > 1e-5 or null_w_err > 1e-5:
+        raise RuntimeError(
+            f"G-COMP3 invariant failed: ortho={ortho_err:.2e}, null_R={null_r_err:.2e}, null_W={null_w_err:.2e}"
+        )
+    diag = {
+        "steps": int(steps),
+        "rank": int(r),
+        "loss_init": round(loss_init, 6),
+        "loss_final": round(best_loss, 6),
+        "ortho_err": ortho_err,
+        "null_r_err": null_r_err,
+        "null_w_err": null_w_err,
+    }
+    return R.astype(np.float32), W.astype(np.float32), b.astype(np.float32), diag
+
+
+def purify_direction(
+    raw_dir: np.ndarray,
+    pooled_acts: np.ndarray,
+    *,
+    U_keep: np.ndarray | None = None,
+    manifold_k: int = 32,
+    sample_diffs: np.ndarray | None = None,
+) -> tuple[np.ndarray, dict[str, float]]:
+    """Manifold + Reflection Steering purification (arXiv:2505.22411, arXiv:2608.25542, arXiv:2410.02355).
+
+    Projects `raw_dir` onto the top-k PCA subspace of `pooled_acts` to strip off-manifold noise,
+    orthogonalizes against the pooled reasoning mean (I - mu mu^T) and AlphaEdit `U_keep`, and
+    computes retention ratio & per-sample directional agreement P(cos(Delta h_i, v) > 0).
+    """
+    v0 = np.asarray(raw_dir, dtype=np.float64).reshape(-1)
+    n0 = float(np.linalg.norm(v0))
+    if n0 < 1e-12:
+        return np.zeros_like(v0, dtype=np.float32), {"retention_ratio": 0.0, "sign_agreement": 0.0}
+    v = v0 / n0
+
+    H = np.asarray(pooled_acts, dtype=np.float64)
+    if H.ndim == 2 and H.shape[0] >= 2:
+        mu = H.mean(axis=0)
+        Hc = H - mu[None, :]
+        _, _, vt = np.linalg.svd(Hc, full_matrices=False)
+        k = max(1, min(int(manifold_k), vt.shape[0]))
+        U_eff = vt[:k].T  # [width, k]
+        v_proj = U_eff @ (U_eff.T @ v)
+        retention = float(np.linalg.norm(v_proj))
+        if retention > 1e-6:
+            v = v_proj
+        mu_n = float(np.linalg.norm(mu))
+        if mu_n > 1e-9:
+            mu_u = mu / mu_n
+            v = v - float(np.dot(v, mu_u)) * mu_u
+    else:
+        retention = 1.0
+
+    if U_keep is not None and U_keep.size > 0:
+        U_k = np.asarray(U_keep, dtype=np.float64)
+        v = v - U_k @ (U_k.T @ v)
+
+    nv = float(np.linalg.norm(v))
+    if nv < 1e-9:
+        return np.zeros_like(v0, dtype=np.float32), {"retention_ratio": round(retention, 4), "sign_agreement": 0.0}
+    v = v / nv
+
+    sign_agree = 1.0
+    if sample_diffs is not None:
+        D = np.asarray(sample_diffs, dtype=np.float64)
+        if D.ndim == 2 and D.shape[0] > 0:
+            dots = D @ v
+            sign_agree = float(np.mean(dots > 0.0))
+
+    return v.astype(np.float32), {
+        "retention_ratio": round(retention, 4),
+        "post_ortho_norm": round(nv, 4),
+        "sign_agreement": round(sign_agree, 4),
+    }
+
+
+def _elias_gamma_bits(k: int) -> float:
+    return float(2 * int(math.floor(math.log2(max(k, 0) + 1))) + 1)
+
+
+def _log2_comb(n: int, k: int) -> float:
+    if k <= 0 or k >= n:
+        return 0.0
+    return (math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)) / math.log(2.0)
+
+
+def compute_mgst_v3_mdl_bits(
+    mgst: dict[str, Any],
+    *,
+    d_eff: int = 64,
+    n_ff: int = 19968,
+    n_heads: int = 32,
+    sigma_0: float = 0.05,
+    sigma_g: float = 0.25,
+    lambda_nuclear: float = 1.0,
+) -> dict[str, Any]:
+    """Kraft-valid prefix description length L(Theta) in bits for an MGST v2/v3 patch (arXiv:2509.22445).
+
+    Measures exact incremental complexity over the frozen base model (empty patch = 0 bits),
+    enforcing the Occam hierarchy: phase gate < sparse neuron/head < manifold CAA < rank-r LoReFT.
+    """
+    layers = mgst.get("layers", [])
+    n_layers = int(mgst.get("n_layers", len(layers)))
+    b_s = 16.0
+    parts = {"header": 0.0, "proj": 0.0, "add": 0.0, "neurons": 0.0, "heads": 0.0, "cond": 0.0, "loreft": 0.0}
+    active_layers = 0
+
+    for ld in layers:
+        layer_bits = 0.0
+        for key_v, key_s in (("attn_proj", "attn_proj_scales"), ("mlp_proj", "mlp_proj_scales")):
+            vecs = ld.get(key_v) or []
+            scs = ld.get(key_s) or []
+            kp = len(vecs)
+            if kp > 0:
+                dof = max(1.0, d_eff * kp - 0.5 * kp * (kp + 1))
+                sn2 = float(sum(float(s) * float(s) for s in scs))
+                bits = _elias_gamma_bits(kp) + kp * b_s + 0.5 * dof * math.log2(1.0 + sn2 / (kp * sigma_0 * sigma_0))
+                parts["proj"] += bits
+                layer_bits += bits
+        for key_v, key_s in (("attn_add", "attn_add_scale"), ("mlp_add", "mlp_add_scale")):
+            sc = float(ld.get(key_s, 0.0))
+            v = ld.get(key_v)
+            if v is not None and abs(sc) > 1e-9:
+                norm2 = float(np.sum((np.asarray(v, dtype=np.float64) * sc) ** 2))
+                bits = b_s + 0.5 * d_eff * math.log2(1.0 + norm2 / (d_eff * sigma_0 * sigma_0))
+                parts["add"] += bits
+                layer_bits += bits
+        ne = ld.get("mlp_neurons") or []
+        if ne:
+            mn = len(ne)
+            bits = _elias_gamma_bits(mn) + _log2_comb(max(n_ff, mn), mn)
+            for _, g in ne:
+                dg = float(g) - 1.0
+                bits += 0.5 * math.log2(1.0 + (dg * dg) / (sigma_g * sigma_g)) + (1.0 if abs(float(g)) < 1e-9 else 0.0)
+            parts["neurons"] += bits
+            layer_bits += bits
+        hg = ld.get("head_gains") or []
+        if hg:
+            mh = len(hg)
+            bits = _elias_gamma_bits(mh) + _log2_comb(max(n_heads, mh), mh)
+            for _, g in hg:
+                dg = float(g) - 1.0
+                bits += 0.5 * math.log2(1.0 + (dg * dg) / (sigma_g * sigma_g))
+            parts["heads"] += bits
+            layer_bits += bits
+        for ck in ("attn_cond", "mlp_cond", "neuron_cond"):
+            c = ld.get(ck)
+            if c and (int(c.get("phase_mask", PHASE_ALL)) != PHASE_ALL or float(c.get("beta", 0.0)) > 0.0):
+                bits = 12.0
+                if float(c.get("beta", 0.0)) > 0.0 and c.get("vec") is not None:
+                    bits += 2.0 * b_s + 0.5 * d_eff * math.log2(1.0 + 1.0 / (sigma_0 * sigma_0))
+                parts["cond"] += bits
+                layer_bits += bits
+        for lk in ("attn_loreft", "mlp_loreft"):
+            lr = ld.get(lk)
+            if lr and int(lr.get("rank", 0)) > 0 and abs(float(lr.get("scale", 0.0))) > 1e-9:
+                rk = int(lr["rank"])
+                sc = float(lr["scale"])
+                R_m = np.asarray(lr["R"], dtype=np.float64)
+                W_m = np.asarray(lr["W"], dtype=np.float64)
+                b_m = np.asarray(lr["b"], dtype=np.float64)
+                diff_m = sc * (W_m - R_m)
+                frob2 = float(np.sum(diff_m * diff_m))
+                svals = np.linalg.svd(diff_m, compute_uv=False)
+                nuc = float(np.sum(svals))
+                stiefel_dof = max(1.0, rk * d_eff - 0.5 * rk * (rk + 1))
+                bits = (
+                    _elias_gamma_bits(rk)
+                    + b_s
+                    + 0.5 * stiefel_dof * math.log2(1.0 + (sc * sc) / (sigma_0 * sigma_0))
+                    + 0.5 * (rk * d_eff) * math.log2(1.0 + frob2 / (rk * d_eff * sigma_0 * sigma_0))
+                    + 0.5 * rk * math.log2(1.0 + float(np.sum((sc * b_m) ** 2)) / (rk * sigma_0 * sigma_0))
+                    + lambda_nuclear * nuc
+                )
+                parts["loreft"] += bits
+                layer_bits += bits
+        if layer_bits > 0.0:
+            active_layers += 1
+
+    if active_layers > 0:
+        parts["header"] = 11.0 + _elias_gamma_bits(active_layers) + _log2_comb(max(n_layers, active_layers), active_layers)
+    total = sum(parts.values())
+    return {
+        "total_bits": round(total, 2),
+        "active_layers": active_layers,
+        "components": {k: round(v, 2) for k, v in parts.items()},
+    }
 
 
 def orthogonalize_projections(

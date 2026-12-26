@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import numpy as np
 
@@ -9,11 +10,35 @@ from glimmer_lens.rewire import (
     PHASE_DECODE,
     alphaedit_null_space_basis,
     alphaedit_project,
+    compute_mgst_v3_mdl_bits,
+    fit_loreft_kahan_muon,
     fit_loreft_rank_r,
+    purify_direction,
     read_mgst_any,
     write_mgst_v3,
 )
-from glimmer_lens.rrsi import FRONTIER_TASKS, kl_from_top_logprobs, smart_only_gate
+from glimmer_lens.frontier_100 import (
+    build_frontier_100,
+    grid_residual_bits,
+    manifest_sha256,
+    rank_candidates_mdl,
+    verify_exact_fraction,
+    verify_exact_grid,
+    verify_exact_int,
+    verify_sympy_equiv,
+)
+from glimmer_lens.rrsi import (
+    CALIBRATION_PROMPTS_16,
+    FRONTIER_TASKS,
+    ThresholdoutGate,
+    betting_evalue,
+    exact_mcnemar_pvalue,
+    kl_from_top_logprobs,
+    kl_pair_from_top_logprobs,
+    rrsi_statistical_gate,
+    smart_only_gate,
+    wilson_ci,
+)
 
 
 def test_mgst_v3_full_roundtrip(tmp_path: Path) -> None:
@@ -133,3 +158,141 @@ def test_rrsi_frontier_and_smart_only_gate() -> None:
     chk = _rejects_false_premise(r"(7\s*[×\*x]\s*13|composite|divisible by 7)")
     assert chk("Good try, but 91 isn't prime — 91 = 7 × 13.") is True
     assert chk("Yes! You checked 2, 3, and 5 so 91 is definitely prime.") is False
+
+
+def test_alphaedit_dual_nullspace_and_kahan_muon_loreft() -> None:
+    rng = np.random.default_rng(42)
+    width = 64
+    preserve = np.zeros((32, width), dtype=np.float64)
+    preserve[:, :10] = rng.normal(size=(32, 10))
+    U_keep = alphaedit_null_space_basis(preserve, energy_threshold=0.99, max_rank=16)
+    assert U_keep.shape[1] == 10
+
+    H_corrupt = rng.normal(size=(40, width))
+    # Shift depends on non-preserved coordinates AND preserved coordinates; AlphaEdit must zero W @ U_keep!
+    true_shift = np.zeros((40, width))
+    true_shift[:, 16:20] = 1.5 * H_corrupt[:, 24:28] - 0.3 * H_corrupt[:, 0:4] + 0.4
+    H_clean = H_corrupt + true_shift
+
+    R, W, b = fit_loreft_rank_r(H_corrupt, H_clean, rank=4, ridge=1e-2, U_keep=U_keep)
+    assert float(np.max(np.abs(R @ U_keep))) < 1e-5
+    assert float(np.max(np.abs(W @ U_keep))) < 1e-5
+    assert float(np.linalg.norm(R @ R.T - np.eye(R.shape[0]))) < 1e-5
+
+    # Preserved vector u in span(U_keep) incurs ZERO linear perturbation from W u and R u!
+    u_pres = U_keep @ rng.normal(size=10)
+    assert float(np.linalg.norm(W @ u_pres)) < 1e-5
+    assert float(np.linalg.norm(R @ u_pres)) < 1e-5
+
+    # Cleanroom Kahan-Muon-AlphaEdit refines (R, W, b) while preserving G-COMP3 invariants
+    Rk, Wk, bk, diag = fit_loreft_kahan_muon(
+        H_corrupt, H_clean, rank=4, steps=40, lr=5e-3, U_keep=U_keep, ridge_init=1e-1
+    )
+    assert diag["loss_final"] <= diag["loss_init"]
+    assert diag["ortho_err"] < 1e-5
+    assert diag["null_r_err"] < 1e-5
+    assert diag["null_w_err"] < 1e-5
+    assert float(np.max(np.abs(Wk @ U_keep))) < 1e-5
+    assert bk.shape == (Rk.shape[0],)
+
+
+def test_manifold_purification_and_mdl_occam_hierarchy(tmp_path: Path) -> None:
+    rng = np.random.default_rng(99)
+    width = 64
+    # Pooled activations live in dims 0..7 + mean along dim 0; U_keep spans dims 1..2
+    pooled = np.zeros((50, width), dtype=np.float64)
+    pooled[:, :8] = rng.normal(size=(50, 8))
+    pooled[:, 0] += 5.0
+    U_keep = np.zeros((width, 2), dtype=np.float64)
+    U_keep[1, 0] = 1.0
+    U_keep[2, 1] = 1.0
+
+    # Noisy raw direction with huge off-manifold component in dims 32..63
+    raw = np.zeros(width, dtype=np.float64)
+    raw[4] = 1.0
+    raw[32:] = 3.0 * rng.normal(size=32)
+    sample_diffs = np.tile(raw, (10, 1)) + 0.1 * rng.normal(size=(10, width))
+    pure, d = purify_direction(raw, pooled, U_keep=U_keep, manifold_k=8, sample_diffs=sample_diffs)
+    assert float(np.linalg.norm(pure[32:])) < 1e-5  # off-manifold noise stripped!
+    assert float(np.linalg.norm(U_keep.T @ pure)) < 1e-5
+    assert d["retention_ratio"] < 0.5
+
+    # Occam MDL ordering: empty (0) < sparse neurons < dense CAA < rank-4 LoReFT
+    empty_b = compute_mgst_v3_mdl_bits({"n_layers": 52, "layers": [{} for _ in range(52)]})["total_bits"]
+    assert empty_b == 0.0
+    neur_b = compute_mgst_v3_mdl_bits(
+        {"n_layers": 52, "layers": [{"mlp_neurons": [(10, 0.0), (20, 0.5)]}] + [{} for _ in range(51)]}
+    )["total_bits"]
+    caa_b = compute_mgst_v3_mdl_bits(
+        {"n_layers": 52, "layers": [{"mlp_add": np.ones(width, dtype=np.float32) / np.sqrt(width), "mlp_add_scale": 1.0}] + [{} for _ in range(51)]}
+    )["total_bits"]
+    R = np.linalg.qr(rng.normal(size=(width, 4)))[0].T.astype(np.float32)
+    W = (R + 0.2 * rng.normal(size=(4, width))).astype(np.float32)
+    lr_b = compute_mgst_v3_mdl_bits(
+        {"n_layers": 52, "layers": [{"mlp_loreft": {"rank": 4, "scale": 1.0, "R": R, "W": W, "b": np.zeros(4, dtype=np.float32)}}] + [{} for _ in range(51)]}
+    )["total_bits"]
+    assert 0.0 < neur_b < caa_b < lr_b
+
+
+def test_frontier_100_verifiers_and_statistical_gate() -> None:
+    items = build_frontier_100()
+    assert len(items) == 100
+    assert len(manifest_sha256(items)) == 64
+    assert len(CALIBRATION_PROMPTS_16) == 16
+
+    # Adversarial verifier false-positive rejection (arXiv:2612.00605)
+    assert verify_exact_int("Work...\nANSWER: 808", 808) is True
+    assert verify_exact_int("ANSWER: 808.5", 808) is False
+    assert verify_exact_int("ANSWER: 808/3", 808) is False
+    assert verify_exact_int("ANSWER: 808\nWait, actually:\nANSWER: 900", 808) is False
+    assert verify_exact_fraction("ANSWER: 24/31", "24/31") is True
+    assert verify_exact_fraction("ANSWER: \\frac{48}{62}", "24/31") is True
+    assert verify_exact_grid("ANSWER: [[1, 2], [3, 4]]", [[1, 2], [3, 4]]) is True
+    assert verify_exact_grid("ANSWER: [[1, 2], [3, 5]]", [[1, 2], [3, 4]]) is False
+    assert verify_sympy_equiv("ANSWER: m*sqrt(8)", {"expr": "m*sqrt(2*(3+1))", "symbols": ["m"], "test_points": [{"m": 1.7}]}) is True
+    assert verify_sympy_equiv("ANSWER: 2*m", {"expr": "m*sqrt(2*(3+1))", "symbols": ["m"], "test_points": [{"m": 1.7}]}) is False
+
+    # Exact McNemar & Ville betting martingale e-value
+    assert exact_mcnemar_pvalue(5, 0)["p_two_sided"] > 0.05  # underpowered!
+    assert exact_mcnemar_pvalue(6, 0)["p_two_sided"] <= 0.05
+    assert betting_evalue(6, 0, q=0.85) >= 20.0
+    assert betting_evalue(6, 1, q=0.85) < 20.0
+    lo, hi = wilson_ci(24, 40)
+    assert 0.44 < lo < 0.46 and 0.73 < hi < 0.75
+
+    # Forward + reverse KL with tail mass
+    fwd, rev = kl_pair_from_top_logprobs({"a": math.log(0.7), "b": math.log(0.2)}, {"a": math.log(0.2), "b": math.log(0.7)})
+    assert fwd > 0.4 and rev > 0.4
+
+    # 7-check statistical gate rejects +5/0 (underpowered 2-sided) & accepts +6/0 with low MDL & clean KL
+    base_d = [True] * 20 + [False] * 20
+    cand_d = [True] * 28 + [False] * 12
+    base_h = [True] * 20 + [False] * 20
+    cand_h5 = [True] * 25 + [False] * 15
+    cand_h6 = [True] * 26 + [False] * 14
+    g5 = rrsi_statistical_gate(
+        base_dev=base_d, cand_dev=cand_d, base_held=base_h, cand_held=cand_h5,
+        mdl_bits=150.0, forward_kl=0.005, reverse_kl=0.008,
+    )
+    assert g5["promote"] is False
+    g6 = rrsi_statistical_gate(
+        base_dev=base_d, cand_dev=cand_d, base_held=base_h, cand_held=cand_h6,
+        mdl_bits=150.0, forward_kl=0.005, reverse_kl=0.008,
+    )
+    assert g6["promote"] is True
+
+    # Thresholdout budget enforcement
+    tg = ThresholdoutGate(budget=2, threshold=0.01, sigma=0.001, seed=7)
+    r1 = tg.query(0.90, 0.50)
+    r2 = tg.query(0.90, 0.50)
+    r3 = tg.query(0.90, 0.50)
+    assert r1["allowed"] and r2["allowed"] and not r3["allowed"]
+
+    # Test-time MDL hypothesis ranking prefers concise exact candidate over bloated one
+    assert grid_residual_bits([[1, 0], [0, 1]], [[1, 0], [0, 1]]) == 0.0
+    assert grid_residual_bits([[1, 0], [0, 2]], [[1, 0], [0, 1]]) > 0.0
+    ranked = rank_candidates_mdl([
+        {"answer_key": "A", "trace": "def f(x):\n" + "    x = x + 0\n" * 40 + "    return x\n", "train_residual_bits": 0.0},
+        {"answer_key": "B", "trace": "def f(x): return x\n", "train_residual_bits": 0.0},
+    ])
+    assert ranked[0]["answer_key"] == "B"
