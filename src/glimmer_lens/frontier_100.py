@@ -166,22 +166,50 @@ def _eval_math_ast(expr_str: str, env: dict[str, float]) -> float:
     return float(_ev(node))
 
 
+def _normalize_latex_math(ans: str) -> str:
+    """Normalize LaTeX math and implicit multiplication into valid Python/SymPy expression syntax."""
+    raw = ans.strip()
+    # Strip surrounding math delimiters ($...$, $$...$$, \(...\), \[...\])
+    if raw.startswith("$$") and raw.endswith("$$") and len(raw) >= 4:
+        raw = raw[2:-2].strip()
+    elif raw.startswith("$") and raw.endswith("$") and len(raw) >= 2:
+        raw = raw[1:-1].strip()
+    raw = raw.replace("\\(", "(").replace("\\)", ")").replace("\\[", "").replace("\\]", "")
+    raw = raw.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
+    for tok in ("\\left", "\\right", "\\,", "\\;", "\\!", "\\quad", "\\qquad"):
+        raw = raw.replace(tok, "")
+    for _ in range(6):
+        raw2 = re.sub(r"\\(?:boxed|text|mathrm|mathbf|operatorname)\{([^{}]+)\}", r"\1", raw)
+        raw2 = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", raw2)
+        raw2 = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", raw2)
+        if raw2 == raw:
+            break
+        raw = raw2
+    raw = re.sub(r"\\sqrt\s+([A-Za-z0-9_]+)", r"sqrt(\1)", raw)
+    raw = raw.replace("\\cdot", "*").replace("\\times", "*").replace("\\div", "/")
+    # Strip remaining LaTeX command backslashes for Greek/math symbols (\alpha -> alpha, \pi -> pi, \hbar -> hbar)
+    raw = re.sub(r"\\([A-Za-z]+)", r"\1", raw)
+    raw = raw.replace("^", "**").replace("{", "(").replace("}", ")")
+    if "=" in raw:
+        raw = raw.split("=")[-1].strip()
+    # Keep function calls attached before whitespace multiplication
+    raw = re.sub(r"\b(sqrt|exp|log|ln|sin|cos|abs)\s+\(", r"\1(", raw)
+    # Implicit multiplication: 2sqrt(3) -> 2*sqrt(3), 16d -> 16*d, 3alpha -> 3*alpha (preserves 1.5e-3)
+    raw = re.sub(r"(\d)(?!(?:[eE][+-]?\d))(?=[A-Za-z_(])", r"\1*", raw)
+    # Implicit multiplication after closing paren: sqrt(3)m -> sqrt(3)*m, (a)(b) -> (a)*(b)
+    raw = re.sub(r"\)(?=[A-Za-z0-9_(])", ")*", raw)
+    # Implicit multiplication across whitespace between operands: m sqrt(3) -> m*sqrt(3)
+    raw = re.sub(r"([A-Za-z0-9_)])\s+(?=[A-Za-z0-9_(])", r"\1*", raw)
+    return raw
+
+
 def verify_sympy_equiv(text: str, spec: dict[str, Any]) -> bool:
     """Verify free-form symbolic/numeric physics answer with SymPy + safe multi-point AST fallback."""
     ans = extract_final_answer_line(text)
     if ans is None or not ans:
         return False
 
-    raw = ans.replace("^", "**")
-    for _ in range(4):
-        raw2 = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", raw)
-        raw2 = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", raw2)
-        if raw2 == raw:
-            break
-        raw = raw2
-    raw = raw.replace("\\pi", "pi").replace("\\cdot", "*").replace("\\times", "*").replace("\\left", "").replace("\\right", "")
-    if "=" in raw:
-        raw = raw.split("=")[-1].strip()
+    raw = _normalize_latex_math(ans)
 
     try:
         import sympy as sp

@@ -390,3 +390,43 @@ def test_fit_cast_condition_vector_separates_domains_and_rejects_noise(tmp_path:
     mdl = compute_mgst_v3_mdl_bits(loaded, d_eff=24)
     assert mdl["components"]["cond"] > 100.0
     assert mdl["components"]["loreft"] > 0.0
+
+
+def test_verify_sympy_equiv_handles_latex_greek_and_implicit_multiplication() -> None:
+    from glimmer_lens.frontier_100 import verify_sympy_equiv
+
+    # Real LaTeX outputs observed from Muse-Glimmer on RTX 5070 Ti (must pass even without SymPy installed)
+    assert verify_sympy_equiv(
+        "ANSWER: 2\\sqrt{3}m",
+        {"expr": "m*sqrt(2*(5+1))", "symbols": ["m"], "test_points": [{"m": 1.7}, {"m": 3.1}]},
+    )
+    assert verify_sympy_equiv(
+        "ANSWER: 3q^2/(16d)",
+        {"expr": "(3/16)*q**2/d", "symbols": ["q", "d"], "test_points": [{"q": 2.3, "d": 1.9}]},
+    )
+    assert verify_sympy_equiv(
+        "ANSWER: \\alpha/L",
+        {"expr": "alpha/L", "symbols": ["alpha", "L"], "test_points": [{"alpha": 1.4, "L": 2.7}]},
+    )
+    assert verify_sympy_equiv(
+        "ANSWER: 3\\alpha/(2L)",
+        {"expr": "3*alpha/(2*L)", "symbols": ["alpha", "L"], "test_points": [{"alpha": 1.4, "L": 2.7}]},
+    )
+    assert verify_sympy_equiv(
+        "ANSWER: \\frac{3\\sqrt{5}}{5}",
+        {"expr": "sqrt(2*9/(1+9))", "symbols": [], "test_points": [{}]},
+    )
+    # Scientific notation must remain intact alongside implicit multiplication
+    assert verify_sympy_equiv(
+        "ANSWER: 1.5e-3 m",
+        {"expr": "0.0015*m", "symbols": ["m"], "test_points": [{"m": 4.2}]},
+    )
+    # Adversarial cases: wrong numeric value, unknown symbol, and code injection must all fail
+    assert not verify_sympy_equiv(
+        "ANSWER: 2\\sqrt{2}m",
+        {"expr": "m*sqrt(2*(5+1))", "symbols": ["m"], "test_points": [{"m": 1.7}]},
+    )
+    assert not verify_sympy_equiv(
+        "ANSWER: __import__('os').system('echo pwn')",
+        {"expr": "1", "symbols": [], "test_points": [{}]},
+    )
