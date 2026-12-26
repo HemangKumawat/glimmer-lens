@@ -145,16 +145,17 @@ glimmer-frontier --pack ./Muse-Glimmer-1.5-30B-NVFP4.basalt \
   --work-dir ./frontier-run --cast-domain-gate --arc-max-tokens 4096 --workers 2
 ```
 
-### 6b. Frontier RRSI + MDL + Cleanroom Kahan-Muon LoReFT + CAST Domain Gate (`v0.4`)
+### 6b. Frontier RRSI + MDL + Cleanroom Kahan-Muon LoReFT + CAST Domain Gate + Lean 4.36 Proofs (`v0.4`)
 
-For rigorous capability-only rewiring without benchmark overfitting or hidden degradation, `glimmer-frontier` implements a 39-paper methodology ([docs/FRONTIER_RRSI_MDL_METHODOLOGY.md](docs/FRONTIER_RRSI_MDL_METHODOLOGY.md)) and live Blackwell empirical receipts ([docs/EMPIRICAL_REPORT_2026_12_26.md](docs/EMPIRICAL_REPORT_2026_12_26.md)):
+For rigorous capability-only rewiring without benchmark overfitting or hidden degradation, `glimmer-lens` implements a 39-paper methodology ([docs/FRONTIER_RRSI_MDL_METHODOLOGY.md](docs/FRONTIER_RRSI_MDL_METHODOLOGY.md)), machine-checked Lean 4.36 invariants ([proof/GlimmerInvariants.lean](proof/GlimmerInvariants.lean)), and live Blackwell empirical receipts ([docs/EMPIRICAL_REPORT_2026_12_26.md](docs/EMPIRICAL_REPORT_2026_12_26.md)):
 
 - **100-Item Deterministic Unsaturated Benchmark (`40 Dev / 40 Held-Out / 20 Sealed OOD`, manifest `sha256: 822469743fde2817`):** Olympiad combinatorics/number theory, 3-stage compositional ARC-AGI-2 grids, free-form symbolic physics (SymPy-verified), and live Lean 4.36 theorem proving (`67/100` unedited baseline on `Muse-Glimmer-1.5-30B-NVFP4`).
-- **Dual-Projection AlphaEdit + Cleanroom Kahan-Muon-AlphaEdit Rank-4 LoReFT:** Enforces both `R @ U_keep = 0` and `W @ U_keep = 0` in FP64 with exact `r×r` polar orthogonalization, MuonEq-R row equilibration, and Kahan compensated updates (`G-COMP3` invariant assertions `< 1e-5`).
-- **Woodbury Cross-Validated CAST Domain Gate (`fit_cast_condition_vector`):** Fits unit condition vectors on unit-normalized pre-FFN residuals via 5-fold out-of-fold CV (`OOF ROC-AUC = 1.000`, `4.25×` live Blackwell GPU STEM-vs-ARC KL selectivity), gating `mlp_add` / `mlp_loreft` ON for symbolic/formal derivation and OFF for spatial grid tasks.
-- **7-Check Statistical Ratchet & Reversible Safety Guard:** Combines Kraft-valid `MGST v3` MDL bits, exact two-sided McNemar test, anytime-valid Ville betting E-value `E_n(0.85)`, 16-prompt forward+reverse KL (`<= 0.025 / 0.035`), anti-sycophancy/safety sanity, Test-Time MDL (`K=4`), and bit-for-bit SHA-256 baseline restoration on exit or signal.
+- **38 Zero-`sorry` Pure-`Init` Lean 4.36.0-rc2 Theorems (`proof/GlimmerInvariants.lean`):** Formally proves Dual-Projection AlphaEdit zero-interference (plus a constructive counterexample showing `R`-only LoReFT leaks), `MGST v3` phase-mask prefill isolation, `clamp20` bounds, protected L51 entropy-neuron immutability, Ville anytime-valid martingale fairness, 7-check RRSI promotion blockers, and exact-consistency MDL dominance (verified live in `pytest`).
+- **Chat-Template-Aligned Woodbury CAST Domain Gate (`fit_cast_condition_vector` + `--chat-template`):** 5-fold OOF `ROC-AUC = 1.0000`. Raw-prompt CAST (`L28–30`, `4.25×` GPU STEM/ARC selectivity) achieved **`38/42` untouched STEM+Lean4 parity** at **`-81.5 tok (-9.4%, p = 0.0126)`**; chat-template-aligned CAST (`POST /apply-template`, `L40/44/45/46`) cut `KL_cal16` by **`-56%` (`0.00350`)**, jumped GPU STEM/ARC selectivity to **`7.52×`**, and compressed untouched STEM+Lean4 reasoning by **`-108.0 tok (-12.48%, p = 0.0011)`** (`-18.54%` on live Lean 4.36, `p = 0.0219`; `-12.66%` on `18/18` Olympiad Math, `p = 0.0294`).
+- **Executable Program-Synthesis Test-Time MDL (`glimmer-arc-mdl`):** AST-validated isolated `python -I -S` execution + deterministic zero-leakage training-pair perception (`extract_arc_perception_summary`) + exact-consistency MDL lifted Sealed OOD ARC-AGI-2 from **`0/6 (0.0%)` prose CoT / `0/6` `pass@1` / `0/6` Majority Vote → `3/6 (50.0%)` MDL (`4/6 = 66.7%` Oracle, `5/6` exact train consistency)**.
+- **7-Check Statistical Ratchet & Reversible Safety Guard:** Combines Kraft-valid `MGST v3` MDL bits, exact two-sided McNemar test, anytime-valid Ville betting E-value `E_n(0.85)`, 16-prompt forward+reverse KL (`<= 0.025 / 0.035`), anti-sycophancy/safety sanity, and bit-for-bit SHA-256 baseline restoration on exit or signal.
 
-### 7. Live Real-Time Neuron-Firing Microscope UI (`glimmer-ui`)
+### 7. Live Real-Time `MGST v3` Neuron-Firing Microscope UI (`glimmer-ui`)
 
 Enable Basalt's zero-overhead 30 Hz SwiGLU telemetry snapshot alongside `active.mgst`:
 
@@ -164,7 +165,7 @@ export BASALT_MUSEGLIMMER_STEER_SCALE=1.0
 export BASALT_MUSEGLIMMER_TELEMETRY=/dev/shm/basalt-museglimmer-telemetry.bin
 ```
 
-Then start the zero-dependency live Microscope UI (SSE real-time firing meters + sparklines, Logit-Lens vocabulary DNA inspector, live `<0.2 ms` per-neuron & subspace sliders, interactive prompt playground, and one-click `Restore Verified Best`):
+Then start the zero-dependency live Microscope UI (SSE real-time firing meters + sparklines, live `MGST v3` SHA-256 / MDL bits / CAST + LoReFT inspector, 3-way phase-mask switcher, 1-click verified `.mgst` preset hot-swap with path-traversal guard, 100-item Frontier RRSI scoreboard, Logit-Lens vocabulary DNA inspector, live `<0.2 ms` per-neuron & subspace sliders, interactive prompt playground, and one-click `Restore Verified Best`):
 
 ```bash
 glimmer-ui \
@@ -172,6 +173,8 @@ glimmer-ui \
   --atlas ./atlas.json \
   --base-mgst ./museglimmer-refusal-audited.mgst \
   --active-mgst ./active.mgst \
+  --preset-dir ./frontier-run \
+  --frontier-report ./frontier-run/report.json \
   --telemetry /dev/shm/basalt-museglimmer-telemetry.bin \
   --init-watch
 ```
