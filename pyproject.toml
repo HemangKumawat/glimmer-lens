@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "glimmer-lens"
-version = "0.1.0"
-description = "Logit-Lens backdoor auditor, pure-Meta FP32 steering compiler, and 16 GB Blackwell offload patches for Meta Muse Glimmer 1.5 30B in Basalt."
+version = "0.4.0"
+description = "16 GB Blackwell offload, Logit-Lens auditing, MGST v3 CAST/LoReFT rewiring, and Frontier RRSI + MDL verification for Meta Muse Glimmer 1.5 30B in Basalt."
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Hemang Kumawat" }]
@@ -24,6 +24,7 @@ glimmer-rewire = "glimmer_lens.rewire:main"
 glimmer-bench = "glimmer_lens.bench:main"
 glimmer-ui = "glimmer_lens.ui_server:main"
 glimmer-rrsi = "glimmer_lens.rrsi:main"
+glimmer-frontier = "glimmer_lens.run_frontier_rrsi:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

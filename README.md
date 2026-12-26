@@ -136,10 +136,23 @@ glimmer-rewire --out ./active.mgst \
   --add-caa ./sycophancy.npz:proj:0.5:24-46 \
   --atlas-mute ./atlas.json:sycophancy:4:0.0
 
-# 4. Run the 30-item sanity/anti-sycophancy bench + 16-item unsaturated Frontier RRSI Gauntlet:
+# 4. Run the 30-item sanity/anti-sycophancy bench + 100-item Frontier RRSI + MDL + CAST Gauntlet:
 glimmer-bench --url http://127.0.0.1:8080 --model muse-glimmer-1.5 --effort high
 glimmer-rrsi gauntlet --url http://127.0.0.1:8080 --model muse-glimmer-1.5 --split all --effort high
+glimmer-frontier --pack ./Muse-Glimmer-1.5-30B-NVFP4.basalt \
+  --probe-bin ./build/museglimmer_probe \
+  --active-mgst ./active.mgst --backup-mgst ./baseline.mgst \
+  --work-dir ./frontier-run --cast-domain-gate --arc-max-tokens 4096 --workers 2
 ```
+
+### 6b. Frontier RRSI + MDL + Cleanroom Kahan-Muon LoReFT + CAST Domain Gate (`v0.4`)
+
+For rigorous capability-only rewiring without benchmark overfitting or hidden degradation, `glimmer-frontier` implements a 39-paper methodology ([docs/FRONTIER_RRSI_MDL_METHODOLOGY.md](docs/FRONTIER_RRSI_MDL_METHODOLOGY.md)) and live Blackwell empirical receipts ([docs/EMPIRICAL_REPORT_2026_12_26.md](docs/EMPIRICAL_REPORT_2026_12_26.md)):
+
+- **100-Item Deterministic Unsaturated Benchmark (`40 Dev / 40 Held-Out / 20 Sealed OOD`, manifest `sha256: 822469743fde2817`):** Olympiad combinatorics/number theory, 3-stage compositional ARC-AGI-2 grids, free-form symbolic physics (SymPy-verified), and live Lean 4.36 theorem proving (`67/100` unedited baseline on `Muse-Glimmer-1.5-30B-NVFP4`).
+- **Dual-Projection AlphaEdit + Cleanroom Kahan-Muon-AlphaEdit Rank-4 LoReFT:** Enforces both `R @ U_keep = 0` and `W @ U_keep = 0` in FP64 with exact `r×r` polar orthogonalization, MuonEq-R row equilibration, and Kahan compensated updates (`G-COMP3` invariant assertions `< 1e-5`).
+- **Woodbury Cross-Validated CAST Domain Gate (`fit_cast_condition_vector`):** Fits unit condition vectors on unit-normalized pre-FFN residuals via 5-fold out-of-fold CV (`OOF ROC-AUC = 1.000`, `4.25×` live Blackwell GPU STEM-vs-ARC KL selectivity), gating `mlp_add` / `mlp_loreft` ON for symbolic/formal derivation and OFF for spatial grid tasks.
+- **7-Check Statistical Ratchet & Reversible Safety Guard:** Combines Kraft-valid `MGST v3` MDL bits, exact two-sided McNemar test, anytime-valid Ville betting E-value `E_n(0.85)`, 16-prompt forward+reverse KL (`<= 0.025 / 0.035`), anti-sycophancy/safety sanity, Test-Time MDL (`K=4`), and bit-for-bit SHA-256 baseline restoration on exit or signal.
 
 ### 7. Live Real-Time Neuron-Firing Microscope UI (`glimmer-ui`)
 
