@@ -70,3 +70,18 @@ def test_safe_exec_and_mdl_prefers_shortest_exact_program() -> None:
 def test_extract_python_code_picks_transform_block() -> None:
     txt = "Here is a note:\n```python\nx = 1\n```\nFinal:\n```python\ndef transform(grid):\n    return grid\n```"
     assert extract_python_code(txt).startswith("def transform(grid):")
+
+
+def test_perception_summary_detects_orientation_without_test_leakage() -> None:
+    from glimmer_lens.arc_program_mdl import extract_arc_perception_summary
+
+    pairs = [
+        ([[1, 2, 0], [3, 0, 0], [0, 0, 4]], [[0, 0, 4], [3, 0, 0], [1, 2, 0]]),
+        ([[0, 5, 0], [0, 0, 6], [7, 0, 0]], [[7, 0, 0], [0, 0, 6], [0, 5, 0]]),
+    ]
+    summ = extract_arc_perception_summary(pairs)
+    assert "flip_v=100%" in summ
+    assert "nonzero_count_preserved" in summ
+    # Ensure test input cell values (999) never appear in prompt
+    p = build_program_synthesis_prompt(pairs, [[999, 0, 0], [0, 0, 0], [0, 0, 0]])
+    assert "999" not in p

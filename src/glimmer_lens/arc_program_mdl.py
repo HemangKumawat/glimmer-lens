@@ -56,24 +56,83 @@ def parse_arc_prompt(prompt: str) -> tuple[list[tuple[list[list[int]], list[list
     return examples, test_in
 
 
+def _color_hist(g: list[list[int]]) -> dict[int, int]:
+    h: dict[int, int] = {}
+    for row in g:
+        for v in row:
+            h[v] = h.get(v, 0) + 1
+    return dict(sorted(h.items()))
+
+
+def _orientations(g: list[list[int]]) -> dict[str, list[list[int]]]:
+    h, w = len(g), len(g[0])
+    return {
+        "identity": [row[:] for row in g],
+        "rot90_cw": [[g[h - 1 - r][c] for r in range(h)] for c in range(w)],
+        "rot90_ccw": [[g[r][w - 1 - c] for r in range(h)] for c in range(w)],
+        "flip_h": [list(reversed(row)) for row in g],
+        "flip_v": [row[:] for row in reversed(g)],
+        "transpose": [list(col) for col in zip(*g)],
+    }
+
+
+def extract_arc_perception_summary(
+    train_pairs: list[tuple[list[list[int]], list[list[int]]]],
+) -> str:
+    """Deterministic zero-leakage structural summary computed strictly from training pairs."""
+    lines: list[str] = ["Deterministic training-pair structural observations:"]
+    orient_scores: dict[str, list[float]] = {}
+    for idx, (inp, out) in enumerate(train_pairs, 1):
+        ih, iw = len(inp), len(inp[0])
+        oh, ow = len(out), len(out[0])
+        ci, co = _color_hist(inp), _color_hist(out)
+        added = sorted(set(co) - set(ci))
+        removed = sorted(set(ci) - set(co))
+        nz_same = sum(v for k, v in ci.items() if k != 0) == sum(v for k, v in co.items() if k != 0)
+        lines.append(
+            f"  Ex {idx}: shape {ih}x{iw}->{oh}x{ow}, colors {ci}->{co}"
+            + (f", added={added}" if added else "")
+            + (f", removed={removed}" if removed else "")
+            + (", nonzero_count_preserved" if nz_same else ", nonzero_count_changed")
+        )
+        for name, og in _orientations(inp).items():
+            if len(og) == oh and len(og[0]) == ow:
+                match = sum(
+                    1 for r in range(oh) for c in range(ow) if og[r][c] == out[r][c]
+                ) / float(oh * ow)
+                orient_scores.setdefault(name, []).append(match)
+    if orient_scores:
+        ranked = sorted(
+            ((sum(v) / len(v), k) for k, v in orient_scores.items() if len(v) == len(train_pairs)),
+            reverse=True,
+        )
+        top_str = ", ".join(f"{k}={100.0 * sc:.0f}%" for sc, k in ranked[:3])
+        lines.append(f"  Mean cell overlap with base orientations: {top_str}")
+    return "\n".join(lines)
+
+
 def build_program_synthesis_prompt(
     train_pairs: list[tuple[list[list[int]], list[list[int]]]],
     test_in: list[list[int]],
     *,
     feedback: str = "",
+    include_perception: bool = True,
 ) -> str:
     """Build a crisp pure-Python program synthesis prompt strictly from training examples."""
     lines = [
         "Deduce the exact multi-step 2D grid transformation rule from the training examples below.",
         "Write a concise, pure-Python function `def transform(grid):` that takes a 2D list of ints",
         "`grid` (without mutating the input) and returns the transformed 2D list of ints.",
-        "Rules: use ONLY Python built-ins (no imports). Return ONLY one ```python ... ``` code block.",
+        "Rules: use ONLY Python built-ins (no imports). Keep reasoning brief and return ONE ```python ... ``` code block.",
         "",
     ]
     for i, (inp, out) in enumerate(train_pairs, 1):
         lines.append(f"Example {i}:")
         lines.append(f"  input  = {json.dumps(inp, separators=(',', ':'))}")
         lines.append(f"  output = {json.dumps(out, separators=(',', ':'))}")
+    if include_perception:
+        lines.append("")
+        lines.append(extract_arc_perception_summary(train_pairs))
     lines.append(f"\nTest input shape: {len(test_in)}x{len(test_in[0])} (your function must generalize, not hardcode).")
     if feedback:
         lines.append("\nPrevious candidate failed training check:")

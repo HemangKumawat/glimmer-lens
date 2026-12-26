@@ -348,7 +348,8 @@ def rank_candidates_mdl(
         surp_b = float(c.get("surprisal_bits", 0.0))
         res_b = float(c.get("train_residual_bits", 0.0))
         p_equiv = freq[str(c["answer_key"])] / max(total_k, 1)
-        mdl_score = alpha_code * code_b + (1.0 - alpha_code) * surp_b + res_b - math.log2(max(p_equiv, 1e-9))
+        res_w = 10.0 * res_b if res_b > 0.0 else 0.0
+        mdl_score = alpha_code * code_b + (1.0 - alpha_code) * surp_b + res_w - math.log2(max(p_equiv, 1e-9))
         scored.append({
             **c,
             "code_bits": code_b,

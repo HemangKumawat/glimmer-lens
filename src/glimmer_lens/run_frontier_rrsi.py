@@ -151,14 +151,38 @@ def unload_basalt_model(url: str, model: str) -> None:
             continue
 
 
-def tokenize_prompts_via_basalt(url: str, model: str, prompts: list[str]) -> list[list[int]]:
-    """Tokenize prompts using Basalt /tokenize."""
+def tokenize_prompts_via_basalt(
+    url: str,
+    model: str,
+    prompts: list[str],
+    *,
+    use_chat_template: bool = False,
+    effort: str = "medium",
+) -> list[list[int]]:
+    """Tokenize prompts using Basalt /tokenize (optionally applying live serving /apply-template first)."""
     out: list[list[int]] = []
     for p in prompts:
+        content = p
+        add_special = True
+        if use_chat_template:
+            tpl = basalt_http(
+                url,
+                "/apply-template",
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": p}],
+                    "reasoning_effort": effort,
+                },
+                method="POST",
+                timeout=30,
+            )
+            if tpl.get("prompt"):
+                content = str(tpl["prompt"])
+                add_special = False
         toks = None
         for path, body in (
-            ("/tokenize", {"model": model, "content": p, "add_special": True}),
-            ("/v1/tokenize", {"model": model, "content": p, "add_special": True}),
+            ("/tokenize", {"model": model, "content": content, "add_special": add_special}),
+            ("/v1/tokenize", {"model": model, "content": content, "add_special": add_special}),
         ):
             try:
                 res = basalt_http(url, path, body, method="POST", timeout=30)
@@ -169,7 +193,7 @@ def tokenize_prompts_via_basalt(url: str, model: str, prompts: list[str]) -> lis
                 continue
         if not toks:
             raise RuntimeError(f"Basalt /tokenize returned no tokens for prompt: {p[:60]!r}")
-        out.append([int(x) for x in toks[:512]])
+        out.append([int(x) for x in toks[:1024]])
     return out
 
 
@@ -658,6 +682,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--caa-scale", type=float, default=2.4, help="Additive steering scale for Candidate 2 CAA")
     ap.add_argument("--loreft-scale", type=float, default=0.15, help="Residual-delta scale for Candidate 3 LoReFT")
     ap.add_argument("--cast-domain-gate", action="store_true", help="Fit cross-validated CAST STEM-vs-ARC+Cal domain gate on Dev")
+    ap.add_argument("--chat-template", action="store_true", help="Apply live Basalt /apply-template before probing so residuals match decode step 0")
     ap.add_argument("--probe-cache-dir", type=Path, default=None, help="Directory for temporary probe_resid_cube.npy (defaults to work-dir)")
     ap.add_argument("--probe-only", action="store_true", help="Only run Phase 2 + live domain/KL-16/telemetry verification")
     args = ap.parse_args(argv)
@@ -695,6 +720,7 @@ def main(argv: list[str] | None = None) -> int:
         "caa_scale": args.caa_scale,
         "loreft_scale": args.loreft_scale,
         "cast_domain_gate": bool(args.cast_domain_gate),
+        "chat_template_aligned": bool(args.chat_template),
         "max_tokens": int(args.max_tokens),
         "arc_max_tokens": arc_mt,
     }
@@ -746,13 +772,17 @@ def main(argv: list[str] | None = None) -> int:
         raw_stem_prompts = [it.prompt for it in dev_stem_items] if args.cast_domain_gate else []
         raw_arc_prompts = [it.prompt for it in dev_arc_items] if args.cast_domain_gate else []
         all_prompts = list(CALIBRATION_PROMPTS_16) + clean_prompts + corrupt_prompts + raw_stem_prompts + raw_arc_prompts
-        cube_name = "probe_resid_cube_cast96.npy" if args.cast_domain_gate else "probe_resid_cube.npy"
+        base_name = "probe_resid_cube_cast96" if args.cast_domain_gate else "probe_resid_cube"
+        cube_name = f"{base_name}_chat.npy" if args.chat_template else f"{base_name}.npy"
         cube_path = probe_cache_dir / cube_name
         if cube_path.exists():
             cube = np.load(cube_path)
             print(f"Loaded cached Dev+Cal residual cube {cube.shape} from {cube_path}", flush=True)
         else:
-            token_lists = tokenize_prompts_via_basalt(args.url, args.model, all_prompts)
+            token_lists = tokenize_prompts_via_basalt(
+                args.url, args.model, all_prompts,
+                use_chat_template=args.chat_template, effort=args.effort,
+            )
             unload_basalt_model(args.url, args.model)
             sync_state["loreft_allocated"] = False
             cube = harvest_residuals_probe(token_lists, probe_bin=args.probe_bin, pack_path=args.pack)
