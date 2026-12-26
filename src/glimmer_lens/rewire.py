@@ -387,6 +387,116 @@ def purify_direction(
     }
 
 
+def fit_cast_condition_vector(
+    pos_acts: np.ndarray,
+    neg_acts: np.ndarray,
+    *,
+    lambdas: tuple[float, ...] = (1e-4, 1e-3, 1e-2, 0.05, 0.25, 1.0, 4.0),
+    k_folds: int = 5,
+    beta_min: float = 6.0,
+    beta_max: float = 120.0,
+) -> tuple[np.ndarray, float, float, dict[str, Any]]:
+    """Fit a cross-validated CAST domain condition vector (arXiv:2409.05907) for Basalt `compute_cast_gate`.
+
+    Basalt computes:
+        cos_v = dot(x_ref, cond_vec) / sqrt(dot(x_ref, x_ref) + 1e-12)
+        gate  = 1 / (1 + exp(-beta * (cos_v - tau)))
+
+    Solves Woodbury ridge-LDA in FP64 on unit-normalized residual states `(Xp_hat, Xn_hat)`
+    strictly via stratified k-fold cross-validation so `lambda`, `tau`, and `beta` are calibrated
+    on out-of-fold cosines (preventing high-dimensional `d=6656` memorization).
+    """
+    Xp = np.asarray(pos_acts, dtype=np.float64)
+    Xn = np.asarray(neg_acts, dtype=np.float64)
+    if Xp.ndim != 2 or Xn.ndim != 2 or Xp.shape[1] != Xn.shape[1]:
+        raise ValueError(f"Expected matching 2D [N, width] arrays, got {Xp.shape} vs {Xn.shape}")
+    if Xp.shape[0] < 2 or Xn.shape[0] < 2:
+        raise ValueError(f"Need >= 2 positive and >= 2 negative samples, got {Xp.shape[0]} and {Xn.shape[0]}")
+
+    Xp_hat = Xp / np.maximum(np.linalg.norm(Xp, axis=1, keepdims=True), 1e-12)
+    Xn_hat = Xn / np.maximum(np.linalg.norm(Xn, axis=1, keepdims=True), 1e-12)
+
+    def _fit_woodbury(P: np.ndarray, N: np.ndarray, lam: float) -> np.ndarray:
+        mu_p = P.mean(axis=0)
+        mu_n = N.mean(axis=0)
+        d_mu = mu_p - mu_n
+        Xw = np.concatenate([P - mu_p[None, :], N - mu_n[None, :]], axis=0)
+        n_tot = float(Xw.shape[0])
+        _, s, vt = np.linalg.svd(Xw, full_matrices=False)
+        s2_n = (s * s) / max(n_tot, 1.0)
+        shrink = s2_n / (s2_n + float(lam))
+        proj = vt.T @ (shrink * (vt @ d_mu))
+        w = (d_mu - proj) / float(lam)
+        nrm = float(np.linalg.norm(w))
+        if nrm < 1e-12:
+            dm_n = float(np.linalg.norm(d_mu))
+            return d_mu / max(dm_n, 1e-12)
+        return w / nrm
+
+    def _roc_auc(pos_s: np.ndarray, neg_s: np.ndarray) -> float:
+        diff = pos_s[:, None] - neg_s[None, :]
+        return float(np.mean((diff > 0.0).astype(np.float64) + 0.5 * (diff == 0.0).astype(np.float64)))
+
+    kf = max(2, min(int(k_folds), Xp_hat.shape[0], Xn_hat.shape[0]))
+    p_folds = np.array_split(np.arange(Xp_hat.shape[0]), kf)
+    n_folds = np.array_split(np.arange(Xn_hat.shape[0]), kf)
+
+    best_key: tuple[float, float, float] = (-1.0, -1e9, -1.0)
+    best_lam = float(lambdas[-1])
+    best_oof_p = np.zeros(Xp_hat.shape[0], dtype=np.float64)
+    best_oof_n = np.zeros(Xn_hat.shape[0], dtype=np.float64)
+
+    for lam in lambdas:
+        oof_p = np.empty(Xp_hat.shape[0], dtype=np.float64)
+        oof_n = np.empty(Xn_hat.shape[0], dtype=np.float64)
+        for fi in range(kf):
+            p_val = p_folds[fi]
+            n_val = n_folds[fi]
+            p_tr = np.concatenate([p_folds[j] for j in range(kf) if j != fi])
+            n_tr = np.concatenate([n_folds[j] for j in range(kf) if j != fi])
+            c_fold = _fit_woodbury(Xp_hat[p_tr], Xn_hat[n_tr], float(lam))
+            oof_p[p_val] = Xp_hat[p_val] @ c_fold
+            oof_n[n_val] = Xn_hat[n_val] @ c_fold
+        auc = _roc_auc(oof_p, oof_n)
+        margin = float(np.median(oof_p) - np.median(oof_n))
+        # Prefer highest OOF AUC, then widest OOF margin, then stronger regularization on exact ties.
+        key = (round(auc, 6), round(margin, 6), float(lam))
+        if key > best_key:
+            best_key = key
+            best_lam = float(lam)
+            best_oof_p = oof_p
+            best_oof_n = oof_n
+
+    med_p = float(np.median(best_oof_p))
+    med_n = float(np.median(best_oof_n))
+    margin = med_p - med_n
+    tau = 0.5 * (med_p + med_n)
+    beta = float(np.clip(4.5 / max(margin, 0.02), beta_min, beta_max))
+
+    def _sig(vals: np.ndarray) -> np.ndarray:
+        z = np.clip(-beta * (vals - tau), -20.0, 20.0)
+        return 1.0 / (1.0 + np.exp(z))
+
+    oof_pos_g = _sig(best_oof_p)
+    oof_neg_g = _sig(best_oof_n)
+    cond_vec = _fit_woodbury(Xp_hat, Xn_hat, best_lam)
+
+    diag = {
+        "best_lambda": best_lam,
+        "k_folds": kf,
+        "oof_auc": round(_roc_auc(best_oof_p, best_oof_n), 4),
+        "oof_pos_cos_med": round(med_p, 4),
+        "oof_neg_cos_med": round(med_n, 4),
+        "oof_margin": round(margin, 4),
+        "tau": round(tau, 5),
+        "beta": round(beta, 2),
+        "oof_pos_gate_mean": round(float(oof_pos_g.mean()), 4),
+        "oof_neg_gate_mean": round(float(oof_neg_g.mean()), 4),
+        "oof_gate_separation": round(float(oof_pos_g.mean() - oof_neg_g.mean()), 4),
+    }
+    return cond_vec.astype(np.float32), float(tau), float(beta), diag
+
+
 def _elias_gamma_bits(k: int) -> float:
     return float(2 * int(math.floor(math.log2(max(k, 0) + 1))) + 1)
 

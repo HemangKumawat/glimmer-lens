@@ -347,3 +347,46 @@ def test_fetch_next_token_top_logprobs_reads_reasoning_content(monkeypatch) -> N
     monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=120: _FakeResp(json.dumps(payload).encode()))
     got = fetch_next_token_top_logprobs("http://127.0.0.1:8080", "muse-glimmer-1.5", "hello", require_nonempty=True)
     assert got == {"First": -0.2, "Let": -1.8}
+
+
+def test_fit_cast_condition_vector_separates_domains_and_rejects_noise(tmp_path: Path) -> None:
+    from glimmer_lens.rewire import fit_cast_condition_vector
+
+    rng = np.random.default_rng(2026)
+    d = 256
+    # True domain direction + shared high-variance nuisance subspace
+    sig = rng.standard_normal(d)
+    sig /= np.linalg.norm(sig)
+    nuis = rng.standard_normal((4, d))
+    nuis /= np.linalg.norm(nuis, axis=1, keepdims=True)
+    pos = 0.6 * sig[None, :] + 3.0 * (rng.standard_normal((28, 4)) @ nuis) + 0.15 * rng.standard_normal((28, d))
+    neg = -0.6 * sig[None, :] + 3.0 * (rng.standard_normal((28, 4)) @ nuis) + 0.15 * rng.standard_normal((28, d))
+
+    cv, tau, beta, diag = fit_cast_condition_vector(pos, neg, k_folds=5)
+    assert cv.shape == (d,)
+    assert abs(float(np.linalg.norm(cv)) - 1.0) < 1e-5
+    assert diag["oof_auc"] >= 0.95
+    assert diag["oof_gate_separation"] >= 0.70
+    assert beta >= 6.0
+
+    # Adversarial check: pure indistinguishable noise must NOT claim high OOF separation
+    noise_p = rng.standard_normal((24, d))
+    noise_n = rng.standard_normal((24, d))
+    _, _, _, ndiag = fit_cast_condition_vector(noise_p, noise_n, k_folds=5)
+    assert ndiag["oof_auc"] < 0.75
+    assert ndiag["oof_gate_separation"] < 0.25
+
+    # MGST v3 roundtrip for CAST-gated LoReFT (cond_slot_mask = 1 << 9) + MDL accounting
+    p_mgst = tmp_path / "cast_loreft.mgst"
+    R = np.eye(2, d, dtype=np.float32)
+    W = (0.5 * np.eye(2, d)).astype(np.float32)
+    b = np.zeros(2, dtype=np.float32)
+    mc = [{"phase_mask": PHASE_DECODE, "cond_slot_mask": (1 << 9), "tau": tau, "beta": beta, "vec": cv}, None]
+    lr = [{"rank": 2, "scale": 0.15, "b": b, "R": R, "W": W}, None]
+    write_mgst_v3(p_mgst, n_layers=2, width=d, mlp_cond=mc, mlp_loreft=lr)
+    loaded = read_mgst_any(p_mgst)
+    assert loaded["layers"][0]["mlp_cond"]["cond_slot_mask"] == (1 << 9)
+    assert abs(loaded["layers"][0]["mlp_cond"]["tau"] - tau) < 1e-5
+    mdl = compute_mgst_v3_mdl_bits(loaded, d_eff=24)
+    assert mdl["components"]["cond"] > 100.0
+    assert mdl["components"]["loreft"] > 0.0

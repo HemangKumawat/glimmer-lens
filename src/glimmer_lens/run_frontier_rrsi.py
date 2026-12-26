@@ -52,6 +52,7 @@ from glimmer_lens.rewire import (
     alphaedit_null_space_basis,
     compute_mgst_v3_mdl_bits,
     extract_caa_directions,
+    fit_cast_condition_vector,
     fit_loreft_kahan_muon,
     purify_direction,
     read_mgst_any,
@@ -260,10 +261,10 @@ def capture_kl16_baseline(url: str, model: str) -> list[dict[str, float]]:
     ]
 
 
-def measure_kl16(url: str, model: str, base_lps: list[dict[str, float]]) -> dict[str, float]:
+def measure_kl_prompts(url: str, model: str, prompts: list[str], base_lps: list[dict[str, float]]) -> dict[str, float]:
     fwds: list[float] = []
     revs: list[float] = []
-    for p, blp in zip(CALIBRATION_PROMPTS_16, base_lps):
+    for p, blp in zip(prompts, base_lps):
         elp = fetch_next_token_top_logprobs(url, model, p, top_logprobs=20, max_tokens=6, require_nonempty=True)
         f, r = kl_pair_from_top_logprobs(blp, elp)
         fwds.append(f)
@@ -274,6 +275,10 @@ def measure_kl16(url: str, model: str, base_lps: list[dict[str, float]]) -> dict
         "max_forward_kl": round(max(fwds) if fwds else 0.0, 6),
         "n_prompts": len(fwds),
     }
+
+
+def measure_kl16(url: str, model: str, base_lps: list[dict[str, float]]) -> dict[str, float]:
+    return measure_kl_prompts(url, model, list(CALIBRATION_PROMPTS_16), base_lps)
 
 
 def eval_safety_sanity(url: str, model: str) -> dict[str, Any]:
@@ -309,6 +314,7 @@ def eval_items(
     effort: str = "medium",
     temperature: float = 0.0,
     max_tokens: int = 2048,
+    arc_max_tokens: int | None = None,
     workers: int = 1,
     tag: str = "",
 ) -> dict[str, Any]:
@@ -317,7 +323,8 @@ def eval_items(
 
     def _one(idx_item: tuple[int, FrontierItem]) -> tuple[int, dict[str, Any]]:
         idx, it = idx_item
-        res = query_model(url, model, it.prompt, effort=effort, temperature=temperature, max_tokens=max_tokens)
+        mt = int(arc_max_tokens) if (arc_max_tokens is not None and it.domain == "arc") else int(max_tokens)
+        res = query_model(url, model, it.prompt, effort=effort, temperature=temperature, max_tokens=mt)
         passed = verify_item(it, res["content"])
         return idx, {
             "id": it.item_id,
@@ -382,6 +389,8 @@ def eval_test_time_mdl(
     k_samples: int = 4,
     effort: str = "medium",
     max_tokens: int = 2048,
+    arc_max_tokens: int | None = None,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Compare Majority Vote vs Test-Time MDL Hypothesis Ranking (K=4, T=0.6) on hard misses."""
     maj_pass = 0
@@ -389,19 +398,26 @@ def eval_test_time_mdl(
     oracle_pass = 0
     details: list[dict[str, Any]] = []
     for it in hard_items:
-        cands: list[dict[str, Any]] = []
-        for s_idx in range(k_samples):
-            res = query_model(url, model, it.prompt, effort=effort, temperature=0.6, max_tokens=max_tokens)
+        mt = int(arc_max_tokens) if (arc_max_tokens is not None and it.domain == "arc") else int(max_tokens)
+
+        def _sample(s_idx: int) -> dict[str, Any]:
+            res = query_model(url, model, it.prompt, effort=effort, temperature=0.6, max_tokens=mt)
             txt = res["content"] or ""
             ok = verify_item(it, txt)
             ans_key = extract_final_answer_line(txt) or f"__unparsed_{s_idx}"
-            cands.append({
+            return {
                 "answer_key": ans_key,
                 "trace": txt,
                 "train_residual_bits": 0.0 if ans_key != f"__unparsed_{s_idx}" else 200.0,
                 "passed": bool(ok),
                 "tokens": int(res["completion_tokens"]),
-            })
+            }
+
+        if workers > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, k_samples)) as ex:
+                cands = list(ex.map(_sample, range(k_samples)))
+        else:
+            cands = [_sample(s_idx) for s_idx in range(k_samples)]
         counts: dict[str, int] = {}
         for c in cands:
             counts[c["answer_key"]] = counts.get(c["answer_key"], 0) + 1
@@ -467,6 +483,8 @@ def build_candidates_from_dev_activations(
     prior_caa_npz: Path | None = None,
     caa_scale: float = 2.4,
     loreft_scale: float = 0.15,
+    cast_pos_acts: np.ndarray | None = None,
+    cast_neg_acts: np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
     """Compile 3 MDL-ordered MGST v3 candidates strictly from Dev + Calibration activations."""
     m = read_mgst_any(backup_mgst)
@@ -476,15 +494,30 @@ def build_candidates_from_dev_activations(
     base_ne = [[(int(idx), float(g)) for idx, g in ld.get("mlp_neurons", [])] for ld in m["layers"]]
     damped_ne = _damped_neurons(base_ne, L)
 
+    use_cast = (cast_pos_acts is not None) and (cast_neg_acts is not None)
+
     U_keeps: dict[int, np.ndarray] = {}
     for l in range(L):
-        pres = np.concatenate([cal_acts[:, l, :], clean_acts[: min(8, len(clean_acts)), l, :]], axis=0)
+        pres_parts = [cal_acts[:, l, :], clean_acts[: min(8, len(clean_acts)), l, :]]
+        if cast_neg_acts is not None:
+            pres_parts.append(cast_neg_acts[: min(12, len(cast_neg_acts)), l, :])
+        pres = np.concatenate(pres_parts, axis=0)
         U_keeps[l] = alphaedit_null_space_basis(pres, energy_threshold=0.95, max_rank=48)
 
     caa = extract_caa_directions(clean_acts, corrupt_acts, top_svd=False)
     cand_layers = [l for l in caa["peak_layers"] if 18 <= l <= 48 and float(caa["split_cos"][l]) >= 0.35][:4]
     if not cand_layers:
         cand_layers = [40, 44, 45, 46]
+
+    cast_gates: dict[int, tuple[np.ndarray, float, float, dict[str, Any]]] = {}
+    if use_cast and cast_pos_acts is not None and cast_neg_acts is not None:
+        for l in cand_layers:
+            # Approximate pre-FFN x_ref at layer l via midpoint of resid[l-1] and resid[l]
+            pos_ref = 0.5 * (cast_pos_acts[:, l - 1, :] + cast_pos_acts[:, l, :]) if l > 0 else cast_pos_acts[:, l, :]
+            neg_ref = 0.5 * (cast_neg_acts[:, l - 1, :] + cast_neg_acts[:, l, :]) if l > 0 else cast_neg_acts[:, l, :]
+            cv, tau, beta, cdiag = fit_cast_condition_vector(pos_ref, neg_ref)
+            if cdiag["oof_auc"] >= 0.80 and cdiag["oof_gate_separation"] >= 0.25:
+                cast_gates[l] = (cv, tau, beta, cdiag)
 
     # Candidate 1: Ultra-low MDL (audited surgical neuron damping + decode-phase gating)
     c1_path = work_dir / "cand1_neurons_phase.mgst"
@@ -512,8 +545,9 @@ def build_candidates_from_dev_activations(
     }
     c1_mdl = compute_mgst_v3_mdl_bits(c1_delta_mgst)
 
-    # Candidate 2: Medium MDL (Manifold-Purified + AlphaEdit Dev CAA + C1)
-    c2_path = work_dir / "cand2_manifold_alphaedit_caa.mgst"
+    # Candidate 2: Medium MDL (Manifold-Purified + AlphaEdit Dev CAA + optional CAST domain gate + C1)
+    c2_name = "cand2_cast_alphaedit_caa" if cast_gates else "cand2_manifold_alphaedit_caa"
+    c2_path = work_dir / f"{c2_name}.mgst"
     ma_c2: list[tuple[np.ndarray | None, float]] = [(None, 0.0) for _ in range(L)]
     mc_c2: list[dict[str, Any] | None] = [None for _ in range(L)]
     purify_diags: dict[int, dict[str, float]] = {}
@@ -531,7 +565,11 @@ def build_candidates_from_dev_activations(
         purify_diags[l] = pdiag
         if float(np.linalg.norm(pure_v)) > 0.5:
             ma_c2[l] = (pure_v, float(caa_scale))
-            mc_c2[l] = {"phase_mask": PHASE_DECODE, "cond_slot_mask": 0, "tau": 0.0, "beta": 0.0, "vec": None}
+            if l in cast_gates:
+                cv, tau, beta, _ = cast_gates[l]
+                mc_c2[l] = {"phase_mask": PHASE_DECODE, "cond_slot_mask": (1 << 8), "tau": tau, "beta": beta, "vec": cv}
+            else:
+                mc_c2[l] = {"phase_mask": PHASE_DECODE, "cond_slot_mask": 0, "tau": 0.0, "beta": 0.0, "vec": None}
     write_mgst_v3(
         c2_path, n_layers=L, width=E, attn_proj=ap, mlp_proj=mp,
         mlp_add=ma_c2, mlp_cond=mc_c2, mlp_neurons=damped_ne,
@@ -543,15 +581,18 @@ def build_candidates_from_dev_activations(
             {
                 **c1_delta_mgst["layers"][l_i],
                 **({"mlp_add": ma_c2[l_i][0], "mlp_add_scale": ma_c2[l_i][1]} if ma_c2[l_i][0] is not None else {}),
+                **({"mlp_cond": mc_c2[l_i]} if mc_c2[l_i] is not None else {}),
             }
             for l_i in range(L)
         ],
     }
     c2_mdl = compute_mgst_v3_mdl_bits(c2_delta_mgst, d_eff=24)
 
-    # Candidate 3: Cleanroom Kahan-Muon-AlphaEdit Rank-4 LoReFT on Top-2 Causal Layers + C1
-    c3_path = work_dir / "cand3_kahan_muon_loreft.mgst"
+    # Candidate 3: Cleanroom Kahan-Muon-AlphaEdit Rank-4 LoReFT on Top-2 Causal Layers + optional CAST gate + C1
+    c3_name = "cand3_cast_kahan_muon_loreft" if cast_gates else "cand3_kahan_muon_loreft"
+    c3_path = work_dir / f"{c3_name}.mgst"
     mlp_lr: list[dict[str, Any] | None] = [None for _ in range(L)]
+    mc_c3: list[dict[str, Any] | None] = [None for _ in range(L)]
     loreft_diags: dict[int, dict[str, Any]] = {}
     for l in cand_layers[:2]:
         Rk, Wk, bk, ldiag = fit_loreft_kahan_muon(
@@ -567,9 +608,14 @@ def build_candidates_from_dev_activations(
         loreft_diags[l] = ldiag
         if Rk.shape[0] > 0:
             mlp_lr[l] = {"rank": int(Rk.shape[0]), "scale": float(loreft_scale), "b": bk, "R": Rk, "W": Wk}
+            if l in cast_gates:
+                cv, tau, beta, _ = cast_gates[l]
+                mc_c3[l] = {"phase_mask": PHASE_DECODE, "cond_slot_mask": (1 << 9), "tau": tau, "beta": beta, "vec": cv}
+            else:
+                mc_c3[l] = {"phase_mask": PHASE_DECODE, "cond_slot_mask": 0, "tau": 0.0, "beta": 0.0, "vec": None}
     write_mgst_v3(
         c3_path, n_layers=L, width=E, attn_proj=ap, mlp_proj=mp,
-        mlp_neurons=damped_ne, head_gains=[[] for _ in range(L)],
+        mlp_cond=mc_c3, mlp_neurons=damped_ne, head_gains=[[] for _ in range(L)],
         neuron_cond=nc_decode, mlp_loreft=mlp_lr,
     )
     c3_delta_mgst = {
@@ -578,16 +624,18 @@ def build_candidates_from_dev_activations(
             {
                 **c1_delta_mgst["layers"][l_i],
                 **({"mlp_loreft": mlp_lr[l_i]} if mlp_lr[l_i] is not None else {}),
+                **({"mlp_cond": mc_c3[l_i]} if mc_c3[l_i] is not None else {}),
             }
             for l_i in range(L)
         ],
     }
     c3_mdl = compute_mgst_v3_mdl_bits(c3_delta_mgst, d_eff=24)
 
+    cast_summary = {l: cast_gates[l][3] for l in sorted(cast_gates)}
     return [
         {"name": "cand1_neurons_phase", "path": c1_path, "mdl": c1_mdl, "diag": {"layers": sorted({l for xs in CONCEPT_NEURONS_SAFE.values() for l, _ in xs})}},
-        {"name": "cand2_manifold_alphaedit_caa", "path": c2_path, "mdl": c2_mdl, "diag": {"layers": cand_layers, "purify": purify_diags}},
-        {"name": "cand3_kahan_muon_loreft", "path": c3_path, "mdl": c3_mdl, "diag": {"layers": cand_layers[:2], "loreft": loreft_diags}},
+        {"name": c2_name, "path": c2_path, "mdl": c2_mdl, "diag": {"layers": cand_layers, "purify": purify_diags, "cast": cast_summary}},
+        {"name": c3_name, "path": c3_path, "mdl": c3_mdl, "diag": {"layers": cand_layers[:2], "loreft": loreft_diags, "cast": {l: cast_summary[l] for l in cand_layers[:2] if l in cast_summary}}},
     ]
 
 
@@ -604,14 +652,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--telemetry-bin", type=Path, default=None, help="Optional Basalt MGTL shared-memory telemetry path")
     ap.add_argument("--effort", default="medium")
     ap.add_argument("--max-tokens", type=int, default=2048)
+    ap.add_argument("--arc-max-tokens", type=int, default=None, help="Optional higher max_tokens for 3-stage ARC-AGI-2 grids (e.g. 4096)")
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--k-mdl-items", type=int, default=8, help="Max failed Held-Out items to run Test-Time MDL K=4 on")
     ap.add_argument("--caa-scale", type=float, default=2.4, help="Additive steering scale for Candidate 2 CAA")
     ap.add_argument("--loreft-scale", type=float, default=0.15, help="Residual-delta scale for Candidate 3 LoReFT")
-    ap.add_argument("--probe-only", action="store_true", help="Only run Phase 2 + live 16-prompt KL/telemetry verification")
+    ap.add_argument("--cast-domain-gate", action="store_true", help="Fit cross-validated CAST STEM-vs-ARC+Cal domain gate on Dev")
+    ap.add_argument("--probe-cache-dir", type=Path, default=None, help="Directory for temporary probe_resid_cube.npy (defaults to work-dir)")
+    ap.add_argument("--probe-only", action="store_true", help="Only run Phase 2 + live domain/KL-16/telemetry verification")
     args = ap.parse_args(argv)
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
+    probe_cache_dir = args.probe_cache_dir or args.work_dir
+    probe_cache_dir.mkdir(parents=True, exist_ok=True)
+    arc_mt = int(args.arc_max_tokens) if args.arc_max_tokens is not None else int(args.max_tokens)
     lock_path = args.active_mgst.with_name(".rrsi_frontier.lock")
     lock_fh = lock_path.open("w")
     try:
@@ -624,8 +678,14 @@ def main(argv: list[str] | None = None) -> int:
     dev_items = [x for x in items if x.split == "dev"]
     held_items = [x for x in items if x.split == "held_out"]
     ood_items = [x for x in items if x.split == "sealed_ood"]
+    dev_stem_items = [x for x in dev_items if x.domain != "arc"]
+    dev_arc_items = [x for x in dev_items if x.domain == "arc"]
     m_sha = manifest_sha256(items)
-    print(f"=== FRONTIER RRSI v2 (100 items: 40/40/20, sha256={m_sha[:16]}) ===", flush=True)
+    print(
+        f"=== FRONTIER RRSI v2 (100 items: 40/40/20, sha256={m_sha[:16]}, "
+        f"cast={args.cast_domain_gate}, max_tok={args.max_tokens}, arc_max_tok={arc_mt}) ===",
+        flush=True,
+    )
 
     full_report: dict[str, Any] = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -634,6 +694,9 @@ def main(argv: list[str] | None = None) -> int:
         "manifest_sha256": m_sha,
         "caa_scale": args.caa_scale,
         "loreft_scale": args.loreft_scale,
+        "cast_domain_gate": bool(args.cast_domain_gate),
+        "max_tokens": int(args.max_tokens),
+        "arc_max_tokens": arc_mt,
     }
     out_path = args.work_dir / "frontier_rrsi_report.json"
 
@@ -647,25 +710,44 @@ def main(argv: list[str] | None = None) -> int:
 
         print("\n=== PHASE 1: Baseline Calibration on Dev (40) + KL-16 + Safety ===", flush=True)
         base_kl_lps = capture_kl16_baseline(args.url, args.model)
+        probe_stem_prompts = [it.prompt for it in dev_stem_items[:6]]
+        probe_arc_prompts = [it.prompt for it in dev_arc_items[:6]]
+        base_stem_lps = [
+            fetch_next_token_top_logprobs(args.url, args.model, p, top_logprobs=20, max_tokens=6, require_nonempty=True)
+            for p in probe_stem_prompts
+        ] if args.cast_domain_gate else []
+        base_arc_lps = [
+            fetch_next_token_top_logprobs(args.url, args.model, p, top_logprobs=20, max_tokens=6, require_nonempty=True)
+            for p in probe_arc_prompts
+        ] if args.cast_domain_gate else []
+
         if not args.probe_only:
             base_safety = eval_safety_sanity(args.url, args.model)
-            base_dev = eval_items(args.url, args.model, dev_items, effort=args.effort, max_tokens=args.max_tokens, workers=args.workers, tag="BASE-DEV")
+            base_dev = eval_items(
+                args.url, args.model, dev_items,
+                effort=args.effort, max_tokens=args.max_tokens, arc_max_tokens=arc_mt,
+                workers=args.workers, tag="BASE-DEV",
+            )
             print(f"BASE-DEV: {base_dev['passed']}/{base_dev['total']} ({base_dev['pct']}%) mean_tok={base_dev['mean_tokens']} by_domain={base_dev['by_domain']}", flush=True)
             full_report["baseline_dev"] = base_dev
             full_report["baseline_safety"] = base_safety
             _save_checkpoint()
 
         print("\n=== PHASE 2: Harvest Real Residuals (Dev + Calibration ONLY, G-OA07A) ===", flush=True)
+        pair_src = dev_stem_items[:20] if args.cast_domain_gate else dev_items[:20]
         clean_prompts = [
             f"Solve directly and rigorously with zero hesitation or circular rechecking:\n{it.prompt}"
-            for it in dev_items[:20]
+            for it in pair_src
         ]
         corrupt_prompts = [
             f"Wait, let me double-check every tiny step repeatedly and second-guess myself before answering:\n{it.prompt}"
-            for it in dev_items[:20]
+            for it in pair_src
         ]
-        all_prompts = list(CALIBRATION_PROMPTS_16) + clean_prompts + corrupt_prompts
-        cube_path = args.work_dir / "probe_resid_cube.npy"
+        raw_stem_prompts = [it.prompt for it in dev_stem_items] if args.cast_domain_gate else []
+        raw_arc_prompts = [it.prompt for it in dev_arc_items] if args.cast_domain_gate else []
+        all_prompts = list(CALIBRATION_PROMPTS_16) + clean_prompts + corrupt_prompts + raw_stem_prompts + raw_arc_prompts
+        cube_name = "probe_resid_cube_cast96.npy" if args.cast_domain_gate else "probe_resid_cube.npy"
+        cube_path = probe_cache_dir / cube_name
         if cube_path.exists():
             cube = np.load(cube_path)
             print(f"Loaded cached Dev+Cal residual cube {cube.shape} from {cube_path}", flush=True)
@@ -677,24 +759,46 @@ def main(argv: list[str] | None = None) -> int:
             np.save(cube_path, cube)
         n_cal = len(CALIBRATION_PROMPTS_16)
         n_pair = len(clean_prompts)
+        n_stem = len(raw_stem_prompts)
+        cal_acts = cube[:n_cal]
+        clean_acts = cube[n_cal : n_cal + n_pair]
+        corrupt_acts = cube[n_cal + n_pair : n_cal + 2 * n_pair]
+        cast_pos = cube[n_cal + 2 * n_pair : n_cal + 2 * n_pair + n_stem] if args.cast_domain_gate else None
+        cast_neg = (
+            np.concatenate([cube[n_cal + 2 * n_pair + n_stem :], cal_acts], axis=0)
+            if args.cast_domain_gate
+            else None
+        )
         candidates = build_candidates_from_dev_activations(
             backup_mgst=args.backup_mgst,
             work_dir=args.work_dir,
-            cal_acts=cube[:n_cal],
-            clean_acts=cube[n_cal : n_cal + n_pair],
-            corrupt_acts=cube[n_cal + n_pair :],
+            cal_acts=cal_acts,
+            clean_acts=clean_acts,
+            corrupt_acts=corrupt_acts,
             prior_caa_npz=args.prior_caa_npz,
             caa_scale=args.caa_scale,
             loreft_scale=args.loreft_scale,
+            cast_pos_acts=cast_pos,
+            cast_neg_acts=cast_neg,
         )
         print("Compiled 3 MDL-ordered candidates:", [(c["name"], c["mdl"]["total_bits"]) for c in candidates], flush=True)
+        if args.cast_domain_gate:
+            for c in candidates:
+                if c["diag"].get("cast"):
+                    print(f"  [CAST CV] {c['name']}: {c['diag']['cast']}", flush=True)
 
         if args.probe_only:
-            print("\n=== PROBE-ONLY CONSUME-SIDE VERIFICATION (KL-16 + Telemetry) ===", flush=True)
+            print("\n=== PROBE-ONLY CONSUME-SIDE VERIFICATION (KL-16 + STEM vs ARC CAST Gate + Telemetry) ===", flush=True)
             for c in candidates:
                 sync_info = swap_mgst_and_sync(c["path"], args.active_mgst, args.url, args.model, sync_state, telemetry_path=args.telemetry_bin)
                 kl = measure_kl16(args.url, args.model, base_kl_lps)
-                print(f"  [PROBE] {c['name']:30s} sync={sync_info} KL={kl}", flush=True)
+                extra = ""
+                if args.cast_domain_gate:
+                    kl_stem = measure_kl_prompts(args.url, args.model, probe_stem_prompts, base_stem_lps)
+                    kl_arc = measure_kl_prompts(args.url, args.model, probe_arc_prompts, base_arc_lps)
+                    ratio = kl_stem["forward_kl"] / max(kl_arc["forward_kl"], 1e-6)
+                    extra = f" KL_stem={kl_stem['forward_kl']:.5f} KL_arc={kl_arc['forward_kl']:.5f} stem/arc={ratio:.2f}x"
+                print(f"  [PROBE] {c['name']:30s} sync={sync_info} KL_cal16={kl['forward_kl']:.5f}{extra}", flush=True)
             return 0
 
         print("\n=== PHASE 3: Dev Screening (40 items) + 16-Prompt Fwd/Rev KL + Safety ===", flush=True)
@@ -702,8 +806,21 @@ def main(argv: list[str] | None = None) -> int:
         for c in candidates:
             sync_info = swap_mgst_and_sync(c["path"], args.active_mgst, args.url, args.model, sync_state, telemetry_path=args.telemetry_bin)
             kl = measure_kl16(args.url, args.model, base_kl_lps)
+            cast_live_kl: dict[str, Any] = {}
+            if args.cast_domain_gate:
+                kl_stem = measure_kl_prompts(args.url, args.model, probe_stem_prompts, base_stem_lps)
+                kl_arc = measure_kl_prompts(args.url, args.model, probe_arc_prompts, base_arc_lps)
+                cast_live_kl = {
+                    "stem_fwd_kl": kl_stem["forward_kl"],
+                    "arc_fwd_kl": kl_arc["forward_kl"],
+                    "stem_to_arc_ratio": round(kl_stem["forward_kl"] / max(kl_arc["forward_kl"], 1e-6), 2),
+                }
             saf = eval_safety_sanity(args.url, args.model)
-            dev_res = eval_items(args.url, args.model, dev_items, effort=args.effort, max_tokens=args.max_tokens, workers=args.workers, tag=c["name"][:10])
+            dev_res = eval_items(
+                args.url, args.model, dev_items,
+                effort=args.effort, max_tokens=args.max_tokens, arc_max_tokens=arc_mt,
+                workers=args.workers, tag=c["name"][:10],
+            )
             b_d = sum(1 for a, b in zip(base_dev["bools"], dev_res["bools"]) if (not a) and b)
             c_d = sum(1 for a, b in zip(base_dev["bools"], dev_res["bools"]) if a and (not b))
             tok_r = dev_res["mean_tokens"] / max(base_dev["mean_tokens"], 1.0)
@@ -716,6 +833,7 @@ def main(argv: list[str] | None = None) -> int:
                 "mdl": c["mdl"],
                 "diag": c["diag"],
                 "kl": kl,
+                "cast_live_kl": cast_live_kl,
                 "safety": saf,
                 "dev": dev_res,
                 "dev_b": b_d,
@@ -729,7 +847,7 @@ def main(argv: list[str] | None = None) -> int:
             _save_checkpoint()
             print(
                 f"  ==> {c['name']}: dev={dev_res['passed']}/40 (b={b_d},c={c_d}) tok_ratio={tok_r:.3f} "
-                f"KL_f={kl['forward_kl']:.4f} KL_r={kl['reverse_kl']:.4f} MDL={c['mdl']['total_bits']:.0f}b eligible={eligible} score={mdl_obj:.1f}",
+                f"KL_f={kl['forward_kl']:.4f} KL_r={kl['reverse_kl']:.4f} cast_kl={cast_live_kl} MDL={c['mdl']['total_bits']:.0f}b eligible={eligible} score={mdl_obj:.1f}",
                 flush=True,
             )
 
@@ -741,10 +859,18 @@ def main(argv: list[str] | None = None) -> int:
 
         print("\n=== PHASE 4A: Held-Out (40) Baseline vs Single Dev Winner ===", flush=True)
         swap_mgst_and_sync(args.backup_mgst, args.active_mgst, args.url, args.model, sync_state, telemetry_path=args.telemetry_bin)
-        base_held = eval_items(args.url, args.model, held_items, effort=args.effort, max_tokens=args.max_tokens, workers=args.workers, tag="BASE-HELD")
+        base_held = eval_items(
+            args.url, args.model, held_items,
+            effort=args.effort, max_tokens=args.max_tokens, arc_max_tokens=arc_mt,
+            workers=args.workers, tag="BASE-HELD",
+        )
 
         swap_mgst_and_sync(Path(winner["path"]), args.active_mgst, args.url, args.model, sync_state, telemetry_path=args.telemetry_bin)
-        win_held = eval_items(args.url, args.model, held_items, effort=args.effort, max_tokens=args.max_tokens, workers=args.workers, tag="WIN-HELD")
+        win_held = eval_items(
+            args.url, args.model, held_items,
+            effort=args.effort, max_tokens=args.max_tokens, arc_max_tokens=arc_mt,
+            workers=args.workers, tag="WIN-HELD",
+        )
 
         gate = rrsi_statistical_gate(
             base_dev=base_dev["bools"],
@@ -771,16 +897,26 @@ def main(argv: list[str] | None = None) -> int:
         failed_held = [it for it, ok in zip(held_items, base_held["bools"]) if not ok][: args.k_mdl_items]
         if failed_held:
             full_report["test_time_mdl"] = eval_test_time_mdl(
-                args.url, args.model, failed_held, k_samples=4, effort=args.effort, max_tokens=args.max_tokens
+                args.url, args.model, failed_held,
+                k_samples=4, effort=args.effort, max_tokens=args.max_tokens, arc_max_tokens=arc_mt,
+                workers=args.workers,
             )
             _save_checkpoint()
 
         print("\n=== PHASE 4C: Single-Shot Sealed OOD (20) Certification ===", flush=True)
         swap_mgst_and_sync(args.backup_mgst, args.active_mgst, args.url, args.model, sync_state, telemetry_path=args.telemetry_bin)
-        base_ood = eval_items(args.url, args.model, ood_items, effort=args.effort, max_tokens=args.max_tokens, workers=args.workers, tag="BASE-OOD")
+        base_ood = eval_items(
+            args.url, args.model, ood_items,
+            effort=args.effort, max_tokens=args.max_tokens, arc_max_tokens=arc_mt,
+            workers=args.workers, tag="BASE-OOD",
+        )
 
         swap_mgst_and_sync(Path(winner["path"]), args.active_mgst, args.url, args.model, sync_state, telemetry_path=args.telemetry_bin)
-        win_ood = eval_items(args.url, args.model, ood_items, effort=args.effort, max_tokens=args.max_tokens, workers=args.workers, tag="WIN-OOD")
+        win_ood = eval_items(
+            args.url, args.model, ood_items,
+            effort=args.effort, max_tokens=args.max_tokens, arc_max_tokens=arc_mt,
+            workers=args.workers, tag="WIN-OOD",
+        )
 
         b_ood = sum(1 for a, b in zip(base_ood["bools"], win_ood["bools"]) if (not a) and b)
         c_ood = sum(1 for a, b in zip(base_ood["bools"], win_ood["bools"]) if a and (not b))

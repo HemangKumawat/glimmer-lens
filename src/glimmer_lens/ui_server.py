@@ -33,7 +33,6 @@ import numpy as np
 
 from glimmer_lens.rewire import (
     PHASE_ALL,
-    PHASE_DECODE,
     read_mgst_any,
     write_mgst_v3,
 )
